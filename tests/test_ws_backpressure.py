@@ -1,6 +1,7 @@
 """Websocket backpressure and buffer reuse tests (#29)."""
 
 import struct
+import time
 
 from remote_desktop import vncproxy
 from remote_desktop.ws import _ws_frame
@@ -54,5 +55,99 @@ def test_stats_snapshot_keys():
         assert key in snap
 
 
+def _pump_harness():
+    """Sockets + buffers for driving _pump directly in a thread."""
+    import socket
+    import threading
+    import types
+
+    upstream_r, upstream_w = socket.socketpair()
+    client_r, client_w = socket.socketpair()
+    wake_r, wake_w = socket.socketpair()
+    wake_r.setblocking(False)
+    wake_w.setblocking(False)
+    handler = types.SimpleNamespace(
+        connection=client_w,
+        wfile=client_w.makefile("wb", buffering=0),
+        client_address=("127.0.0.1", 0),
+    )
+    stop = threading.Event()
+    c2s = vncproxy._Pending(65536)
+    c2c = vncproxy._Pending(65536)
+    t = threading.Thread(
+        target=vncproxy._pump,
+        args=(handler, upstream_w, c2s, c2c, threading.Lock(), stop, [time.time()], wake_r),
+        daemon=True,
+    )
+    return {
+        "socks": (upstream_r, upstream_w, client_r, client_w, wake_r, wake_w),
+        "handler": handler,
+        "stop": stop,
+        "c2s": c2s,
+        "c2c": c2c,
+        "thread": t,
+        "wake_w": wake_w,
+    }
+
+
+def test_pump_forwards_input_without_waiting_for_the_tick():
+    """A buffered pointer/key event must reach VNC immediately, not on the
+    next 0.5 s select() timeout (the old up-to-500 ms click stall)."""
+    h = _pump_harness()
+    h["thread"].start()
+    time.sleep(0.05)  # park the pump inside the long select()
+    try:
+        t0 = time.monotonic()
+        h["c2s"].extend(b"pointer-event")
+        vncproxy._wake(h["wake_w"])
+        h["socks"][0].settimeout(0.25)
+        assert h["socks"][0].recv(64) == b"pointer-event"
+        assert time.monotonic() - t0 < 0.25
+    finally:
+        h["stop"].set()
+        vncproxy._wake(h["wake_w"])
+        h["thread"].join(timeout=1)
+        assert not h["thread"].is_alive()
+        for s in h["socks"]:
+            s.close()
+
+
+def test_pump_still_forwards_upstream_frames_and_control_replies():
+    h = _pump_harness()
+    h["thread"].start()
+    try:
+        h["socks"][0].sendall(b"\x01\x02")
+        h["socks"][2].settimeout(0.5)
+        assert h["socks"][2].recv(64) == _ws_frame(b"\x01\x02")
+        # pong queued by the reader is flushed on the same wakeup
+        h["c2c"].extend(b"\x8a\x01p")
+        vncproxy._wake(h["wake_w"])
+        assert h["socks"][2].recv(64) == b"\x8a\x01p"
+    finally:
+        h["stop"].set()
+        vncproxy._wake(h["wake_w"])
+        h["thread"].join(timeout=1)
+        for s in h["socks"]:
+            s.close()
+
+
 def test_shutdown_all_safe_with_no_clients():
     assert vncproxy.shutdown_all() == 0
+
+
+def test_clients_empty_without_sessions():
+    assert vncproxy.clients() == []
+
+
+def test_clients_reports_peer_addresses():
+    class _H:
+        client_address = ("10.0.0.2", 5555)
+
+    h = _H()
+    with vncproxy._live_lock:
+        vncproxy._live.add(h)
+    try:
+        assert vncproxy.clients() == [{"peer": "10.0.0.2"}]
+    finally:
+        with vncproxy._live_lock:
+            vncproxy._live.discard(h)

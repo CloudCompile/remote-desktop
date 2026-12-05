@@ -354,12 +354,26 @@ export default class Display {
             return;
         }
 
+        // Blob URLs instead of data: URLs: no main-thread base64 encode
+        // and no giant data-URL parse for every JPEG rect. The URL is
+        // revoked once the image has been drawn (see _scanRenderQ).
+        let url = null;
+        let src;
+        if (typeof Blob !== "undefined" && typeof URL !== "undefined" &&
+            typeof URL.createObjectURL === "function") {
+            url = URL.createObjectURL(new Blob([arr], { type: mime }));
+            src = url;
+        } else {
+            src = "data: " + mime + ";base64," + Base64.encode(arr);
+        }
+
         const img = new Image();
-        img.src = "data: " + mime + ";base64," + Base64.encode(arr);
+        img.src = src;
 
         this._renderQPush({
             'type': 'img',
             'img': img,
+            'url': url,
             'x': x,
             'y': y,
             'width': width,
@@ -487,9 +501,17 @@ export default class Display {
                             Log.Error("Decoded image has incorrect dimensions. Got " +
                                       a.img.width + "x" + a.img.height + ". Expected " +
                                       a.width + "x" + a.height + ".");
+                            if (a.url) {
+                                URL.revokeObjectURL(a.url);
+                                a.url = null;
+                            }
                             return;
                         }
                         this.drawImage(a.img, a.x, a.y);
+                        if (a.url) {
+                            URL.revokeObjectURL(a.url);
+                            a.url = null;
+                        }
                     } else {
                         a.img._noVNCDisplay = this;
                         a.img.addEventListener('load', this._resumeRenderQ);

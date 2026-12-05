@@ -50,8 +50,9 @@ isolation. Measure the producer cost independently of PulseAudio with:
 ffmpeg -f lavfi -i sine=frequency=440:duration=60 -c:a libopus -b:a 96k -f webm - > /dev/null
 ```
 
-Numbers for the WebRTC alternative are in
-[ADR-0006](adr/ADR-0006-webrtc-media-transport.md).
+Numbers for the WebRTC alternative (removed in v2.6.14) are in
+[ADR-0006](adr/ADR-0006-webrtc-media-transport.md) and
+[ADR-0008](adr/0008-remove-webrtc-transport.md).
 
 Numbers are runner-dependent; compare against a run on the same machine,
 not against this table.

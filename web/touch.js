@@ -36,7 +36,8 @@ export function initTouch(app) {
                      longPressMs: 450, haptics: false, extraKeys: false,
                      tapClick: true, tapDrag: true,
                      // v2.2.0: input model + gesture tuning (#41 #45 #46)
-                     mode: 'trackpad', scrollPx: 34, tapSlop: 14, threeFinger: true };
+                     mode: 'trackpad', scrollPx: 34, tapSlop: 14, threeFinger: true,
+                     dragLock: false };
   let settings = defaults;
   try { settings = { ...defaults, ...(JSON.parse(localStorage.getItem('touchSettings') || '{}')) }; } catch (_) {}
   const saveSettings = () => { try { localStorage.setItem('touchSettings', JSON.stringify(settings)); } catch (_) {} };
@@ -72,8 +73,15 @@ export function initTouch(app) {
   const cursor = document.createElement('div');
   cursor.id = 'trackpadCursor';
   cursor.innerHTML = '<div class="ring"></div><div class="dot"></div>';
+  // never let a leftover ring sit on a desktop screen before the first gesture
+  if (app.desktop) cursor.style.display = 'none';
   document.body.appendChild(cursor);
-  const showCursor = () => { if (settings.mode === 'direct') return; cursor.style.display = 'block'; paintCursor(); };
+  // Desktop browsers have a real pointer: the synthetic ring would just sit in
+  // the way (and double up with noVNC's remote cursor), so it stays hidden.
+  const showCursor = () => {
+    if (settings.mode === 'direct' || app.desktop) return;
+    cursor.style.display = 'block'; paintCursor();
+  };
   const hideCursor = () => { cursor.style.display = 'none'; };
   const paintCursor = () => { cursor.style.transform = `translate(${cursorPos.sx}px,${cursorPos.sy}px)`; };
   const setPressed = (on) => cursor.classList.toggle('pressed', on);
@@ -292,6 +300,13 @@ export function initTouch(app) {
   const tapSlop = () => Math.max(4, settings.tapSlop || 14);
   const TAP_MS = 260;
 
+  let dragLocked = false;
+  function releaseDragLock(){
+    if (!dragLocked) return;
+    dragLocked = false; dragging = false; dragArmed = 0;
+    setPressed(false); sendCursor(0); haptic(8);
+    actionToast('Drag released');
+  }
   function clickAt(buttonMask) {
     sendCursor(buttonMask);
     setPressed(true);
@@ -491,9 +506,12 @@ export function initTouch(app) {
           const inv = settings.scrollInvert;
           const mask = (down !== inv) ? 0x10 : 0x08;       // fingers down -> wheel down (invert flips)
           if (settings.mode === 'direct') {
-            const p = clientToCanvas(mx, my);              // scroll at the fingers (#41)
-            sendPointer(p.x, p.y, mask);
-            setTimeout(() => sendPointer(p.x, p.y, 0), 25);
+            // scroll at the fingers, but keep any held button (drag + scroll)
+            const holder = [...touches.values()].find(s => s.pressed);
+            const base = holder ? holder.pressed : 0;
+            const p = clientToCanvas(holder ? holder.x : mx, holder ? holder.y : my);
+            sendPointer(p.x, p.y, base | mask);
+            setTimeout(() => sendPointer(p.x, p.y, base), 25);
           } else {
             sendCursor(mask);
             setTimeout(() => sendCursor(0), 25);
@@ -566,6 +584,8 @@ export function initTouch(app) {
             }
           }
         }
+      } else if (dragLocked) {
+        if (!moved && dur < TAP_MS) releaseDragLock();
       } else if (!dragging) {
         if (!moved && dur < TAP_MS && !lifted.some(s => s.longFired || s.ateDouble)) {
           if (lifted.length === 1 && settings.tapClick) {
@@ -591,12 +611,19 @@ export function initTouch(app) {
     }
 
     if (dragging && touches.size === 0) {
-      // end of double-tap-drag
-      dragging = false;
-      dragArmed = 0;
-      setPressed(false);
-      sendCursor(0);
-      haptic(8);
+      if (settings.dragLock) {
+        // keep button 1 down after the finger lifts; the next tap releases
+        dragLocked = true;
+        setPressed(true);
+        haptic(10);
+        actionToast('Drag locked · tap to release');
+      } else {
+        dragging = false;
+        dragArmed = 0;
+        setPressed(false);
+        sendCursor(0);
+        haptic(8);
+      }
     }
     if (touches.size === 0 && rafId) { cancelAnimationFrame(rafId); rafId = null; pending = null; }
   }, { passive: false });
@@ -606,7 +633,7 @@ export function initTouch(app) {
     touches.forEach(st => { if (st.longTimer) clearTimeout(st.longTimer); });
     touches.clear();
     gest = null; swipe = null;
-    if (dragging) { dragging = false; setPressed(false); }
+    if (dragging || dragLocked) { dragging = false; dragLocked = false; setPressed(false); }
     if (rafId) { cancelAnimationFrame(rafId); rafId = null; pending = null; }
     sendCursor(0);
   }, { passive: false });
@@ -650,7 +677,9 @@ export function initTouch(app) {
       } else openKeyboard();
       showCursor();
     });
-  } else {
+  } else if (!app.desktop) {
+    // fallback for touch devices without a toolbar Keys button; a desktop
+    // browser has a hardware keyboard and uses the shell's Keys palette
     const b = document.createElement('button');
     b.textContent = '⌨';
     b.setAttribute('aria-label', 'Open keyboard');
@@ -679,9 +708,30 @@ export function initTouch(app) {
   let lastMobileValue = kb.value || '';
   const keysyms = { Backspace: 0xff08, Enter: 0xff0d, Tab: 0xff09, Escape: 0xff1b,
                     ArrowLeft: 0xff51, ArrowUp: 0xff52, ArrowRight: 0xff53, ArrowDown: 0xff54 };
+  // Sticky/locked modifiers from the extra-keys panel must also apply to
+  // special keys typed on the soft keyboard (Enter, Tab, arrows) — the text
+  // paths go through /api/paste and cannot carry modifiers.
+  const kbModStack = new Map();   // code -> modifiers pressed for that key
+  const stickyMods = () => ['Ctrl', 'Alt', 'Shift', 'Win'].filter(m => mods[m] || locks[m]);
+  const modKeysym = m => (DOMKeyTable[m] || [])[0];
   const queueMobileKey = (keysym, code, down) => {
     mobileTextChain = mobileTextChain.then(() => {
-      if (rfb) rfb.sendKey(keysym, code, down);
+      if (!rfb) return;
+      if (down) {
+        const ms = stickyMods();
+        if (ms.length) {
+          for (const m of ms) { const ks = modKeysym(m); if (ks !== undefined) rfb.sendKey(ks, m, true); }
+          kbModStack.set(code, ms);
+        }
+        rfb.sendKey(keysym, code, true);
+      } else {
+        rfb.sendKey(keysym, code, false);
+        const ms = kbModStack.get(code) || [];
+        for (const m of [...ms].reverse()) { const ks = modKeysym(m); if (ks !== undefined) rfb.sendKey(ks, m, false); }
+        kbModStack.delete(code);
+        for (const m of ms) if (!locks[m]) mods[m] = false;   // one-shot unless locked
+        if (ms.length) buildExtraKeys();
+      }
     });
   };
   const queueBackspaces = count => {
@@ -1093,6 +1143,10 @@ export function initTouch(app) {
     row(L('more.accel', 'Acceleration'), mkCheck(settings.accel, v => { settings.accel = v; saveSettings(); }));
     row(L('more.tapClick', 'Tap to click'), mkCheck(settings.tapClick, v => { settings.tapClick = v; saveSettings(); }, L('more.tapClick', 'Tap to click')));
     row(L('more.tapDrag', 'Double-tap + drag'), mkCheck(settings.tapDrag, v => { settings.tapDrag = v; saveSettings(); }, L('more.tapDrag', 'Double-tap + drag')));
+    row(L('more.dragLock', 'Drag lock (tap to release)'), mkCheck(settings.dragLock, v => {
+      settings.dragLock = v; saveSettings();
+      if (!v) releaseDragLock();
+    }, L('more.dragLock', 'Drag lock (tap to release)')));
     row(L('more.scrollInvert', 'Invert scroll'), mkCheck(settings.scrollInvert, v => { settings.scrollInvert = v; saveSettings(); }, L('more.scrollInvert', 'Invert scroll')));
     row(L('more.scrollSpeed', 'Scroll speed'), mkRange('10', '80', '2', settings.scrollPx,
       v => { settings.scrollPx = parseInt(v, 10); saveSettings(); }, L('more.scrollSpeed', 'Scroll speed')));
@@ -1178,7 +1232,7 @@ export function initTouch(app) {
     touches.forEach(st => { if (st.longTimer) clearTimeout(st.longTimer); });
     touches.clear();
     gest = null; swipe = null;
-    if (dragging) { dragging = false; setPressed(false); }
+    if (dragging || dragLocked) { dragging = false; dragLocked = false; setPressed(false); }
     if (rafId) { cancelAnimationFrame(rafId); rafId = null; pending = null; }
     sendCursor(0);
   };
@@ -1197,7 +1251,11 @@ export function initTouch(app) {
     resetZoom,
     setMode,
     toggleMode: () => setMode(settings.mode === 'direct' ? 'trackpad' : 'direct'),
-    rebuild: () => { buildTouchMenu(); buildKeysEditor(); } };
+    rebuild: () => { buildTouchMenu(); buildKeysEditor(); },
+    // desktop Keys palette reuses the same keysym parser + sticky modifiers
+    pressKeys,
+    focus: () => { try { rfb.focus(); } catch (_) {} },
+    release: () => { try { rfb._canvas.blur(); } catch (_) {} } };
   window.__touchActions = {
     copy: () => pressKeys('Ctrl+c'),
     paste: async () => {

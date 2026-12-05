@@ -41,6 +41,12 @@ jobs:
               print("inline <script> found (CSP #117 forbids it):", bad)
               raise SystemExit(1)
           PY
+          # worklets must come from a served file: the CSP is script-src
+          # 'self' (#117), so a blob: module is refused at runtime (mic-in)
+          if grep -rn "addModule" web/ | grep -q "createObjectURL\|new Blob"; then
+            echo "blob: worklet module load found — serve the processor as a file (CSP #117)"
+            exit 1
+          fi
           # the service-worker cache version must track the release (#128):
           # a stale version serves old JS to clients forever
           python3 - <<'PY'
@@ -48,13 +54,14 @@ jobs:
           sw = pathlib.Path("web/sw.js").read_text()
           srv = pathlib.Path("remote_desktop/config.py").read_text()
           idx = pathlib.Path("web/index.html").read_text()
+          shell = pathlib.Path("web/app/shell.js").read_text()
           sw_v = re.search(r"const VERSION = '([^']+)'", sw).group(1).lstrip("v")
           srv_v = re.search(r'VERSION = "([^"]+)"', srv).group(1).lstrip("v")
-          reg = re.search(r"serviceWorker\.register\('/sw\.js\?v=([^']+)'", idx)
+          reg = re.search(r"serviceWorker\.register\('/sw\.js\?v=([^']+)'", idx + shell)
           meta = re.search(r'app-version" content="([^"]+)"', idx)
           reg_v = (reg.group(1) if reg else "")
           meta_v = (meta.group(1) if meta else "").lstrip("v")
-          for label, got in (("web/sw.js VERSION", sw_v), ("index.html register ?v=", reg_v), ("index.html app-version", meta_v)):
+          for label, got in (("web/sw.js VERSION", sw_v), ("shell.js register ?v=", reg_v), ("index.html app-version", meta_v)):
               if got != srv_v:
                   print(f"{label} = {got!r} != server version {srv_v!r} — bump on every release")
                   raise SystemExit(1)

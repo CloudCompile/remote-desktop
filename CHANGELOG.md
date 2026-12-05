@@ -10,6 +10,156 @@ Format: [Keep a Changelog](https://keepachangelog.com/), semver.
 - v3.0.0 — see [ROADMAP.md](ROADMAP.md) for milestones, release themes
   and linked issues.
 
+## [2.7.3] — 2026-11-17
+
+### Added
+
+- **Desktop shell.** A fine pointer with hover now gets a layout built for a
+  mouse instead of the phone overlay: the toolbar is docked in a 64 px strip
+  and the canvas ends above it (nothing is covered), menus open as centred
+  dialogs, rows put the label beside the control, and hover/cursor states are
+  in place. Chosen before first paint from `(hover: hover) and (pointer: fine)`;
+  `?shell=desktop|touch` forces either shell.
+- **Keys palette** (toolbar Keys on a desktop): sends Ctrl+Alt+Del, Alt+Tab,
+  Alt+F4, Super, Print Screen, Ctrl+Alt+←/→, Esc and Tab as VNC key events,
+  plus a text box and a "Release keyboard" action.
+- `Ctrl+Shift+V` (Cmd+Shift+V) pastes the host clipboard into the focused
+  remote window; plain Ctrl+V still uses the remote clipboard.
+- Desktop viewport defaults to **Remote**: the desktop is sized to the browser
+  window (1× CSS px, 3 Mpx budget) so text is native and nothing is letterboxed.
+  Automatic resizes yield to other connected viewers.
+- Desktop copy for the intro tour; the tour no longer auto-opens on desktop.
+
+### Changed
+
+- `targetSize()` measures the canvas host (`#screen`), not `#app`, so the
+  reserved dock is excluded from the desktop size on every shell.
+- 1080p and 1440p options in Desktop width.
+
+### Fixed
+
+- **Narrow menu on landscape tablets/phones.** The landscape sheet rule set
+  `left:50%` with an auto width, so the hub shrank to a 200 px column after the
+  menu rebuild. The sheet now has an explicit `min(560px,94vw)` width.
+
+## [2.7.2] — 2026-11-17
+
+### Fixed
+
+- **Blank screen after the menu rebuild.** Restoring the hub panels moved
+  the connection overlay (plus toast, folder picker and tour card) out of
+  the document, so boot aborted before the socket opened and the page
+  stayed black with no "Connecting…" overlay. The elements are back in
+  place and the boot path is verified.
+
+## [2.7.1] — 2026-11-17
+
+### Changed
+
+- **Menu rebuild.** The toolbar defaults to six buttons (Apps, Windows,
+  Keys, Audio, Files, Menu); Store, Touch and Fullscreen move into the
+  menu and stay available in the toolbar customizer. "More" is now a hub:
+  large destination tiles (Display, Input, Audio, System, App store,
+  Security) plus Fullscreen/Reconnect quick actions.
+- The old grab-bag settings sheet is split into three focused panels with
+  back navigation: **Display** (viewport, zoom, geometry, width, quality,
+  wake, appearance, orientation), **Input** (trackpad/keys settings),
+  **System** (connection, host load, clipboard, toolbar, edges, session).
+- Every setting keeps its value and position in the flow; existing
+  toolbar customisations migrate once to the compact default and can be
+  re-pinned from System → Toolbar.
+
+## [2.7.0] — 2026-11-17
+
+Mobile phases 2–5 ([docs/MOBILE.md](docs/MOBILE.md)).
+
+### Added
+
+- **Adaptive stream quality.** "Auto" steps the Tight quality and
+  compression pseudo-encodings from measured RTT, frame backlog and
+  bytes/s: degrade fast, recover slowly, never above the manual ceiling.
+  Honors `navigator.connection.saveData` / `effectiveType` for the
+  starting tier, and shows the live tier (`q4 · c6`).
+- **Extra frame request** for high-latency pull-mode links: one extra
+  incremental request per completed update, bounded at two in flight, so
+  frame rate is not one frame per RTT. Toggle in More; no effect when the
+  server pushes (continuous updates).
+- **Connection diagnostics**: Stream / Last frame / Queue, Viewers and
+  Transport (`push (continuous)` / `pull`) in More → Connection.
+- **`GET /api/vnc/clients`** — active VNC websocket proxies, used by the
+  shared-geometry guard.
+- **Drag lock** (keep button 1 down after a double-tap-drag; the next tap
+  releases) and direct-mode scrolling that keeps a held button down.
+- **Sticky modifiers** from the extra-keys panel now apply to special
+  keys typed on the soft keyboard (Ctrl+Enter, Alt+Tab, …).
+
+### Changed
+
+- **Desktop sizing** in remote-resize mode is derived from the visible
+  canvas in CSS px × density (DPR capped at 2) with a 1.2 Mpix budget,
+  replacing the hardcoded 1000 px floor; the manual width is remembered
+  per device class (phone portrait/landscape, tablet, desktop).
+- A client no longer auto-resizes the shared desktop while another
+  viewer is connected.
+
+### Fixed
+
+- Returning to manual quality left compression at the value auto had
+  picked instead of the previous default.
+
+## [2.6.16] — 2026-11-17
+
+Mobile phases 0 and 1 ([docs/MOBILE.md](docs/MOBILE.md)).
+
+### Added
+
+- **Live stream diagnostics.** More → Connection now shows updates/s,
+  KiB/s, time since the last frame and render-queue depth; `?diag=1`
+  pins the same numbers over the canvas for a real-device session.
+- **PWA shortcuts** (Apps / Keyboard / Files), `display_override`,
+  `launch_handler`, manifest `id` and categories.
+
+### Changed
+
+- **The stream pauses in the background.** After 10 s hidden the client
+  disconnects instead of keeping the framebuffer going in a pocket, and
+  reconnects (with a fresh full frame) on return. A quick app switch
+  stays under the grace period and costs nothing.
+- **Dead sockets are detected.** Two consecutive `/api/health`
+  failures while the websocket still claims to be open force a
+  reconnect, so a half-open socket after sleep/NAT expiry heals in ~10 s
+  instead of waiting for the next input.
+- **Online/offline aware reconnects.** `navigator.onLine` events stop
+  the reconnect backoff from hammering a dead radio and reconnect
+  immediately when the network returns.
+
+## [2.6.14] — 2026-11-17
+
+### Removed
+
+- The WebRTC media transport (`RD_WEBRTC`, `RD_WEBRTC_STUN`,
+  `RD_WEBRTC_TURN_*`, `/api/webrtc/*`, `remote_desktop/webrtc.py`, the
+  client "Video transport (beta)" switch and the `rtcVideo` overlay).
+  It never beat the noVNC path: all media went through a shared TCP-only
+  TURN relay, the server software-encoded a second copy of the screen on
+  the same two vCPUs while noVNC kept streaming, and input still rode the
+  websocket, so it could not improve the one-way round trip. See
+  [ADR-0008](docs/adr/0008-remove-webrtc-transport.md).
+
+## [2.6.13] — 2026-11-17
+
+### Fixed
+
+- Input latency: the VNC websocket proxy only flushed client bytes at
+  the top of a 0.5 s `select()` loop, so a pointer or key event could
+  sit up to half a second before reaching Xvnc — and while dragging it
+  was forwarded once per framebuffer update. The reader thread now
+  wakes the pump through a socketpair, and the upstream VNC connection
+  sets `TCP_NODELAY`, so input is forwarded as soon as it arrives.
+- Client decode: JPEG rectangles arrive as blob URLs instead of
+  `data:` URLs, removing a main-thread base64 encode and data-URL parse
+  per rect (the URL is revoked once the image is drawn).
+
 ## [2.6.12] — 2026-11-16
 
 ### Fixed

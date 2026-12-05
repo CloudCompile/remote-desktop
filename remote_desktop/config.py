@@ -15,7 +15,7 @@ never hand-maintained. Secrets (marked secret=True) are redacted there.
 import os
 import re
 
-VERSION = "2.6.12"
+VERSION = "2.7.4"
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WEB_DIR = os.path.join(BASE_DIR, "web")
@@ -302,48 +302,6 @@ SCHEMA = [
         "bool",
         False,
         "Opt-in passkey/WebAuthn support; requires the optional 'webauthn' package (#110).",
-    ),
-    _Setting(
-        "webrtc",
-        "RD_WEBRTC",
-        "bool",
-        False,
-        "Opt-in WebRTC transport: the framebuffer + audio as real media tracks "
-        "decoded by the browser's hardware pipeline (#137). Requires the optional "
-        "'aiortc' package; the noVNC websocket keeps carrying input.",
-    ),
-    _Setting(
-        "webrtc_stun",
-        "RD_WEBRTC_STUN",
-        "str",
-        "stun:stun.l.google.com:19302",
-        "Comma-separated STUN servers for the server-side ICE gathering — the "
-        "browser needs the host's public reflexive candidate. Empty = host "
-        "candidates only (loopback/tailnet deployments).",
-    ),
-    _Setting(
-        "webrtc_turn_urls",
-        "RD_WEBRTC_TURN_URLS",
-        "str",
-        "",
-        "Comma-separated TURN URLs (turn:/turns: with ?transport=tcp) used by both "
-        "the server peer and the browser; needed when inbound UDP is blocked (#137).",
-    ),
-    _Setting(
-        "webrtc_turn_user",
-        "RD_WEBRTC_TURN_USER",
-        "str",
-        "",
-        "TURN credential username (Metered/OpenRelay credential).",
-        secret=True,
-    ),
-    _Setting(
-        "webrtc_turn_pass",
-        "RD_WEBRTC_TURN_PASS",
-        "str",
-        "",
-        "TURN credential password.",
-        secret=True,
     ),
     _Setting(
         "rp_id",
@@ -664,11 +622,6 @@ NOTIFY_WEBHOOK = VALUES["notify_webhook"]
 NOTIFY_ENABLED = VALUES["notify_enabled"]
 VNC_PASSWORD = VALUES["vnc_password"]
 TOTP_REQUIRED = VALUES["totp_required"]
-WEBRTC = VALUES["webrtc"]
-WEBRTC_STUN = VALUES["webrtc_stun"]
-WEBRTC_TURN_URLS = VALUES["webrtc_turn_urls"]
-WEBRTC_TURN_USER = VALUES["webrtc_turn_user"]
-WEBRTC_TURN_PASS = VALUES["webrtc_turn_pass"]
 
 # Child-process environment (X11 + PulseAudio) used by every spawned tool.
 XAUTHORITY = os.environ.get("XAUTHORITY", os.path.join(HOME, ".Xauthority"))

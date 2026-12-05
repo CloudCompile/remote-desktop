@@ -55,6 +55,24 @@ def stats_snapshot():
         return dict(_stats)
 
 
+def clients():
+    """Active websocket proxies — one per connected browser tab.
+
+    Used by the client's geometry guard so a phone reconnect cannot resize
+    the shared desktop out from under another viewer (Phase 3, docs/MOBILE.md).
+    """
+    with _live_lock:
+        handlers = list(_live)
+    out = []
+    for h in handlers:
+        try:
+            peer = h.client_address[0]
+        except Exception:
+            peer = "?"
+        out.append({"peer": peer})
+    return out
+
+
 def _bump(key, n=1):
     with _stats_lock:
         _stats[key] += n
@@ -95,7 +113,14 @@ class _Pending:
 
 
 def _connect(timeout=5):
-    return socket.create_connection((config.VNC_HOST, config.VNC_PORT), timeout=timeout)
+    sock = socket.create_connection((config.VNC_HOST, config.VNC_PORT), timeout=timeout)
+    try:
+        # remote-desktop input is tiny, frequent frames: never let Nagle
+        # hold a pointer/key event waiting for an ACK (#latency)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+    return sock
 
 
 # ---------------------------------------------------------------- VNC auth (#122)
@@ -219,13 +244,42 @@ def _send_to_client(handler, data):
     return True
 
 
-def _pump(handler, target, c2s, c2c, c2s_lock, stop, last_activity):
+def _wake(wake_w):
+    """Nudge the pump thread that a buffer has input (#input-latency).
+
+    Non-blocking: a full socket buffer already guarantees a pending wake,
+    so dropping the byte is correct."""
+    try:
+        wake_w.send(b"\0")
+    except (BlockingIOError, InterruptedError):
+        pass
+    except OSError:
+        pass
+
+
+def _drain(wake_r):
+    """Consume pending wake bytes so select() blocks again."""
+    try:
+        while wake_r.recv(4096):
+            pass
+    except (BlockingIOError, InterruptedError):
+        pass
+    except OSError:
+        pass
+
+
+def _pump(handler, target, c2s, c2c, c2s_lock, stop, last_activity, wake_r):
     """Move bytes for one upstream connection until it or the client ends.
 
     Returns 'upstream' when the upstream connection died (client may be
     kept for a reconnect), or 'client'/'idle' when the client side ends.
     Single-writer: only this thread writes to the client socket and the
     upstream socket, so byte order is preserved in both directions.
+
+    Latency: select() also watches a wakeup socket that the reader thread
+    writes to whenever it buffers client bytes. Without it, input waited
+    for the next upstream frame (or up to _SELECT_TICK, 0.5 s on an idle
+    desktop) before being forwarded — a click could sit half a second.
     """
     while not stop.is_set():
         # 1. flush buffered client frames to the upstream, in order
@@ -249,10 +303,16 @@ def _pump(handler, target, c2s, c2c, c2s_lock, stop, last_activity):
             return "client"
         if stop.is_set():
             return "client"
-        # 3. forward upstream bytes to the client
+        # 3. forward upstream bytes to the client; wake early for input
         try:
-            ready, _, _ = select.select([target], [], [], _SELECT_TICK)
-            if ready:
+            ready, _, _ = select.select([target, wake_r], [], [], _SELECT_TICK)
+            if wake_r in ready:
+                _drain(wake_r)
+                # flush the new input first, unless output is also ready
+                # (never starve the framebuffer for a chatty client)
+                if target not in ready:
+                    continue
+            if target in ready:
                 data = target.recv(_PEEK)
                 if not data:
                     return "upstream"
@@ -328,6 +388,11 @@ def websocket_proxy(handler):
     c2c = _Pending(config.WS_HIGH_WATER)  # control replies back to the client (pongs)
     c2s_lock = threading.Lock()
     reader = ws._WsReader(handler.rfile)
+    # Input wakeup: the reader signals this when it buffers bytes so the
+    # pump forwards them immediately instead of waiting for the tick (#latency)
+    wake_r, wake_w = socket.socketpair()
+    wake_r.setblocking(False)
+    wake_w.setblocking(False)
 
     def client_to_target():
         """Reader thread: parse client frames into c2s (bounded). All socket
@@ -340,12 +405,14 @@ def websocket_proxy(handler):
                 op, payload = fr
                 if op == 0x8:  # close
                     c2c.extend(ws._ws_close_frame())
+                    _wake(wake_w)
                     break
                 if op == 0x9:  # ping -> pong (echoed to client)
                     if not c2c.extend(bytes((0x8A, len(payload))) + payload):
                         with _stats_lock:
                             _stats["slow_drops"] += 1
                         break
+                    _wake(wake_w)
                     continue
                 if op in (0x1, 0x2, 0x0) and payload:  # text/binary/continuation
                     with c2s_lock:
@@ -358,10 +425,12 @@ def websocket_proxy(handler):
                             "ws proxy: client buffer overflow; dropping slow client", peer=handler.client_address[0]
                         )
                         break
+                    _wake(wake_w)
         except Exception:
             pass
         finally:
             stop.set()
+            _wake(wake_w)  # let the pump observe stop without waiting for the tick
 
     t = threading.Thread(target=client_to_target, daemon=True)
     t.start()
@@ -371,7 +440,7 @@ def websocket_proxy(handler):
     last_activity = [time.time()]
     try:
         while True:
-            status = _pump(handler, target, c2s, c2c, c2s_lock, stop, last_activity)
+            status = _pump(handler, target, c2s, c2c, c2s_lock, stop, last_activity, wake_r)
             if status != "upstream" or stop.is_set():
                 break
             # upstream lost while the client is still open -> reconnect (#39)
@@ -414,11 +483,17 @@ def websocket_proxy(handler):
         pass
     finally:
         stop.set()
+        _wake(wake_w)
         try:
             target.close()
         except Exception:
             pass
-        t.join(timeout=2)
+        t.join(timeout=2)   # reader is done with the wake sockets after this
+        for s in (wake_r, wake_w):
+            try:
+                s.close()
+            except OSError:
+                pass
         with _stats_lock:
             _stats["active"] -= 1
             _stats["closed"] += 1

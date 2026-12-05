@@ -75,6 +75,10 @@ import { initTouch } from '../touch.js';
 
 const $ = id => document.getElementById(id);
 const root = document.documentElement;
+// Set pre-paint by app/boot.js from `(hover:hover) and (pointer:fine)`, or
+// forced with ?shell=desktop|touch. Desktop gets a docked toolbar, dialog
+// menus and a rescue keyboard palette instead of the phone overlay chrome.
+const DESKTOP = root.classList.contains('desktop');
 const screenEl = $('screen'), appEl = $('app');
 const probe = $('probe'), statusEl = $('status');
 let rfb = null, connected = false;
@@ -224,7 +228,10 @@ function osOverlaysEdge(){
   try { return matchMedia('(display-mode: fullscreen)').matches; } catch (_) { return false; }
 }
 function computeInsets(){
-  if (!isTouch()) return { ins: {t:0,b:0,l:0,r:0}, how: 'desktop browser' };
+  // Desktop reserves the dock via CSS (`html.desktop #screen{bottom:var(--dock)}`)
+  // so the remote viewport ends above the toolbar instead of being covered by
+  // a floating overlay. --ib stays for OS safe areas only.
+  if (!isTouch()) return { ins: {t:0,b:0,l:0,r:0}, how: 'desktop browser · docked toolbar' };
   const e = envInsets();
   const manual = store.get('nav', null);
   const nav = manual !== null ? parseInt(manual, 10) : NAV_DEFAULT;
@@ -275,22 +282,82 @@ addEventListener('orientationchange', () => setTimeout(updateKbInset, 300));
 /* ------------------------------------------------------------------ *
  *  Remote desktop size: same proportions as the visible area          *
  * ------------------------------------------------------------------ */
+function deviceClass(){
+  const w = Math.max(innerWidth, innerHeight), s = Math.min(innerWidth, innerHeight);
+  if (w >= 1000) return 'desktop';
+  if (s >= 600) return 'tablet';
+  return innerWidth > innerHeight ? 'phone-l' : 'phone-p';
+}
+function dwStoreKey(){ return 'dw:' + deviceClass(); }
+function manualWidth(){
+  const v = parseInt(store.get(dwStoreKey(), store.get('dw', '0')), 10);
+  return Number.isFinite(v) && v > 0 ? v : 0;
+}
+
+// Phase 3 (docs/MOBILE.md): size the desktop to the *visible canvas* in CSS
+// px × density (DPR capped at 2), never to device pixels. That keeps text
+// sharp at 1:1 and stops an old hardcoded 1000px floor from downscaling the
+// whole desktop on a phone.
 function targetSize(){
-  const r = appEl.getBoundingClientRect();
-  const minW = parseInt(store.get('dw', '0'), 10);
-  let w = minW > 0 ? minW : Math.max(r.width, 1000);
-  let h = w * (r.height / Math.max(1, r.width));
+  // Measure the canvas host, not the whole app: on a desktop the docked
+  // toolbar reserves the bottom strip, so #screen is shorter than #app.
+  const r = screenEl.getBoundingClientRect();
+  const cssW = Math.max(320, Math.round(r.width || innerWidth));
+  const cssH = Math.max(240, Math.round(r.height || innerHeight));
+  // Desktop browsers render at CSS pixel density: 2× on a Retina monitor
+  // means 2× the pixels to encode and push for no readable gain at these
+  // font sizes, so the desktop path stays at 1× and spends the budget on
+  // area instead.
+  const dpr = DESKTOP ? 1 : Math.min(2, Math.max(1, window.devicePixelRatio || 1));
+  const manual = manualWidth();
+  let w = manual || Math.round(cssW * dpr);
+  let h = Math.round(w * (cssH / cssW));
+  // A portrait phone can otherwise ask for more pixels than a monitor; a
+  // desktop window wants its full width so text stays native instead of
+  // being upscaled by the client.
+  const budget = DESKTOP ? 3000000 : 1200000;
+  if (w * h > budget) {
+    const k = Math.sqrt(budget / (w * h));
+    w = Math.round(w * k); h = Math.round(h * k);
+  }
+  if (!manual && w < 640) {
+    const k = 640 / w;
+    w = Math.round(w * k); h = Math.round(h * k);
+  }
   w = Math.max(320, Math.round(w / 8) * 8);
   h = Math.max(240, Math.round(h / 8) * 8);
   return { w, h };
 }
 
+// Geometry is shared by every client of the same X session, so a phone
+// reconnect must not resize the desktop out from under another viewer.
+let viewers = { n: 1, t: 0 };
+async function otherViewers(){
+  if (Date.now() - viewers.t < 8000) return Math.max(0, viewers.n - 1);
+  try {
+    const r = await fetch('/api/vnc/clients', { cache: 'no-store' });
+    if (r.ok) {
+      const j = await r.json();
+      viewers = { n: (j.count | 0) || 1, t: Date.now() };
+    }
+  } catch (_) { viewers.t = 0; }
+  return Math.max(0, viewers.n - 1);
+}
+
 let lastApiSize = '';
-async function matchDesktop(force){
+// `force` = the user just asked for it (picker, Match button): then a resize
+// wins over other viewers. `quiet` keeps automatic calls (connect, relayout)
+// from announcing a locked size on every load.
+async function matchDesktop(force, quiet){
   if (!rfb) return;
   // Only remote-resize mode may change the desktop size (#43); local fit /
   // fill / 1:1 modes are purely client-side scaling.
-  if (store.get('vpMode', 'fit') !== 'remote') return;
+  if (store.get('vpMode', defaultVpMode()) !== 'remote') return;
+  const others = await otherViewers();
+  if (!force && others > 0) {
+    if (!quiet) status(`Desktop size locked (${others} other viewer${others > 1 ? 's' : ''})`);
+    return;
+  }
   const t = targetSize();
   if (rfb._supportsSetDesktopSize) {
     rfb._requestRemoteResize();
@@ -310,6 +377,7 @@ async function matchDesktop(force){
 
 function relayout(){
   applyInsets();
+  if ($('dw')) $('dw').value = String(manualWidth());
   if (rfb) { clearTimeout(relayout.t); relayout.t = setTimeout(() => matchDesktop(false), 400); }
   updateVpInfo();
 }
@@ -317,7 +385,11 @@ function relayout(){
 /* ------------------------------------------------------------------ *
  *  Viewport modes (#43): fit / fill / 1:1 / remote-resize             *
  * ------------------------------------------------------------------ */
-function vpMode(){ return store.get('vpMode', 'fit'); }
+// Desktop sizes the framebuffer to the browser window so text is native
+// instead of being upscaled by the client. A phone keeps local "fit": it must
+// not resize a desktop that other viewers are using.
+function defaultVpMode(){ return DESKTOP ? 'remote' : 'fit'; }
+function vpMode(){ return store.get('vpMode', defaultVpMode()); }
 function paintVpSeg(){
   document.querySelectorAll('#vpSeg button').forEach(b => {
     const on = b.dataset.mode === vpMode();
@@ -337,7 +409,7 @@ function updateVpInfo(){
       (stretched ? 'stretched' : 'aspect preserved') + ` · ${vpMode()}`;
   } catch (_) { if ($('vpScale')) $('vpScale').textContent = ''; }
 }
-function applyVpMode(){
+function applyVpMode(userAsked){
   paintVpSeg();
   if (!rfb) return;
   const m = vpMode();
@@ -346,10 +418,13 @@ function applyVpMode(){
   rfb.resizeSession = m === 'remote';    // only remote-resize may change the desktop
   if (window.__touch && window.__touch.setVpMode) window.__touch.setVpMode(m);
   updateVpInfo();
-  if (m === 'remote') matchDesktop(true);
+  // An explicit pick beats other viewers; the automatic resize on load and on
+  // relayout yields to them instead of yanking the desktop out from under a
+  // phone that is also connected.
+  if (m === 'remote') matchDesktop(!!userAsked, !userAsked);
 }
 document.querySelectorAll('#vpSeg button').forEach(b =>
-  b.addEventListener('click', () => { store.set('vpMode', b.dataset.mode); applyVpMode(); }));
+  b.addEventListener('click', () => { store.set('vpMode', b.dataset.mode); applyVpMode(true); }));
 $('vpReset').addEventListener('click', () => {
   if (window.__touch && window.__touch.resetZoom) window.__touch.resetZoom();
   updateVpInfo();
@@ -367,6 +442,163 @@ const wsUrl = (location.protocol === 'https:' ? 'wss' : 'ws') + '://' +
 const wsPassword = readVar('password', '');
 
 let reconnectDelay = 1000, reconnectTimer = null, userDisconnected = false;
+// Phase 1 (docs/MOBILE.md): lifecycle state. `pausedHidden` means the phone
+// tab went to the background and we stopped the stream on purpose, so the
+// disconnect handler must not schedule a reconnect behind the user's back.
+let pausedHidden = false, offline = false, healthFails = 0, hideTimer = null;
+const HIDDEN_PAUSE_MS = 10000;
+
+function scheduleReconnect(){
+  clearTimeout(reconnectTimer);
+  if (userDisconnected || pausedHidden) return;
+  if (offline) {
+    // no point hammering a dead radio; 'online' kicks the reconnect
+    reconnectTimer = setTimeout(scheduleReconnect, 5000);
+    return;
+  }
+  reconnectTimer = setTimeout(() => { if (!offline) connect(); }, reconnectDelay);
+  reconnectDelay = Math.min(reconnectDelay * 2, 15000);
+}
+
+/* ------------------------------------------------------------------ *
+ *  Phase 0 (docs/MOBILE.md): what the phone actually sees             *
+ * ------------------------------------------------------------------ */
+const perf = { rx: 0, updates: 0, t0: performance.now(), lastUpdate: 0,
+               fps: 0, kbps: 0, queue: 0 };
+
+// Phase 5: with continuous updates (server push) there is nothing to do.
+// In pull mode one extra incremental request keeps two frames in flight, so
+// frame rate is no longer limited to one frame per RTT. Exactly one extra
+// request per completed update keeps the total bounded at two.
+function maybePipeline(r){
+  if (!r || r._enabledContinuousUpdates) return;
+  if (store.get('pipe', '1') !== '1') return;
+  if (document.hidden || offline) return;
+  if (rttMs === null || rttMs < 150) return;
+  if (perf.kbps > 4000) return;             // fast link: don't double the work
+  try { RFB.messages.fbUpdateRequest(r._sock, true, 0, 0, r._fbWidth, r._fbHeight); } catch (_) {}
+}
+
+function perfInstall(r){
+  perf.rx = 0; perf.updates = 0; perf.t0 = performance.now();
+  perf.lastUpdate = 0; perf.fps = 0; perf.kbps = 0; perf.queue = 0;
+  // bytes: Websock has a single message handler, so wrap it and re-bind
+  // the websocket (a second on('message') would replace noVNC's handler)
+  try {
+    const sock = r._sock, ws = sock && sock._websocket;
+    if (sock && ws) {
+      const orig = sock._recvMessage.bind(sock);
+      sock._recvMessage = e => {
+        const d = e && e.data;
+        perf.rx += (d && (d.byteLength || d.length)) || 0;
+        return orig(e);
+      };
+      ws.onmessage = sock._recvMessage;
+    }
+  } catch (_) {}
+  // updates/s: one FramebufferUpdate message per desktop frame batch
+  try {
+    const orig = r._framebufferUpdate.bind(r);
+    r._framebufferUpdate = function(){
+      const ret = orig();
+      if (ret) {
+        perf.updates++;
+        perf.lastUpdate = performance.now();
+        maybePipeline(r);
+      }
+      return ret;
+    };
+  } catch (_) {}
+}
+
+setInterval(() => {
+  const now = performance.now();
+  const dt = Math.max(0.2, (now - perf.t0) / 1000);
+  perf.fps = Math.round((perf.updates / dt) * 10) / 10;
+  perf.kbps = Math.round((perf.rx / 1024) / dt);
+  perf.updates = 0; perf.rx = 0; perf.t0 = now;
+  try { perf.queue = (rfb && rfb._display && rfb._display._renderQ) ? rfb._display._renderQ.length : 0; } catch (_) {}
+  updateConnBox();
+}, 1000);
+
+/* ------------------------------------------------------------------ *
+ *  Phase 1 (docs/MOBILE.md): lifecycle                               *
+ * ------------------------------------------------------------------ */
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    // Suppress auto-reconnect immediately: the OS may freeze this tab (and
+    // kill the socket) before the grace timer ever fires. The stream itself
+    // stops after the grace period, so a quick app switch costs nothing.
+    pausedHidden = true;
+    clearTimeout(hideTimer);
+    hideTimer = setTimeout(() => {
+      if (!document.hidden || userDisconnected || !connected) return;
+      lastDropReason = 'paused while hidden';
+      try { rfb?.disconnect(); } catch (_) {}
+      updateConnBox();
+    }, HIDDEN_PAUSE_MS);
+    return;
+  }
+  clearTimeout(hideTimer);
+  healthFails = 0;
+  if (pausedHidden) {
+    pausedHidden = false;
+    if (!connected) {
+      lastDropReason = 'resumed';
+      reconnectDelay = 1000;
+      connect();
+    } else {
+      pingHealth();          // still connected: a normal resume, nothing to do
+    }
+  } else if (connected) {
+    pingHealth();
+  }
+});
+
+addEventListener('offline', () => {
+  offline = true;
+  healthFails = 0;
+  setQuality('down');
+  lastDropReason = 'offline';
+  status('No network', true);
+  updateConnBox();
+});
+addEventListener('online', () => {
+  offline = false;
+  status('Network back');
+  updateConnBox();
+  if (!connected && !userDisconnected && !pausedHidden) {
+    clearTimeout(reconnectTimer);
+    reconnectDelay = 1000;
+    connect();
+  }
+});
+
+/* ------------------------------------------------------------------ *
+ *  Live diagnostics overlay: open the app with ?diag=1                *
+ * ------------------------------------------------------------------ */
+const DIAG = readVar('diag', '') === '1';
+let diagEl = null;
+function paintDiag(){
+  if (!DIAG) return;
+  if (!diagEl) {
+    diagEl = document.createElement('div');
+    diagEl.id = 'diag';
+    diagEl.style.cssText = 'position:fixed;left:6px;top:calc(env(safe-area-inset-top,0px) + 6px);' +
+      'z-index:95;font:11px/1.45 ui-monospace,Menlo,monospace;color:#9f9;' +
+      'background:rgba(0,0,0,.62);padding:5px 7px;border-radius:6px;pointer-events:none;' +
+      'white-space:pre;max-width:82vw;overflow:hidden';
+    document.body.appendChild(diagEl);
+  }
+  const age = perf.lastUpdate ? ((performance.now() - perf.lastUpdate) / 1000).toFixed(1) + 's' : '—';
+  diagEl.textContent =
+    `${document.hidden ? 'hidden' : (connected ? 'connected' : (pausedHidden ? 'paused' : 'down'))} · ${offline ? 'OFFLINE' : 'online'}\n` +
+    `rtt ${rttMs === null ? '—' : rttMs + 'ms'} · ${perf.fps} fps · ${perf.kbps} KiB/s\n` +
+    `frame ${age} ago · queue ${perf.queue} · reconn ${reconnectCount} · ` +
+    `${rfb?._enabledContinuousUpdates ? 'push' : 'pull'} · ` +
+    `fb ${rfb?._display?._fbWidth || '?'}×${rfb?._display?._fbHeight || '?'} · ` +
+    `zoom ${Math.round((window.__touch?.getZoom?.() || 1) * 100)}%`;
+}
 
 function connect(){
   clearTimeout(reconnectTimer);
@@ -381,7 +613,7 @@ function connect(){
   rfb = new RFB(screenEl, wsUrl, { credentials: { password: wsPassword } });
   window.rfb = rfb;
   applyVpMode();                    // scaleViewport / clipViewport / resizeSession per mode (#43)
-  rfb.qualityLevel = parseInt(store.get('quality', '6'), 10);
+  applyQuality();                   // manual ceiling or the auto tier
 
   // custom resize: keep the remote desktop the same proportions as the visible area
   rfb._requestRemoteResize = function(){
@@ -394,6 +626,7 @@ function connect(){
   rfb.addEventListener('connect', () => {
     connected = true;
     reconnectDelay = 1000;
+    perfInstall(rfb);                    // Phase 0 counters (docs/MOBILE.md)
     $('overlay').classList.add('hide');
     status('Connected');
     setQuality('');                      // unknown until the first ping
@@ -403,6 +636,17 @@ function connect(){
     else initTouchOnce();
     applyVpMode();
     paintTouchBtn();
+    runShortcut();
+    // Desktop: the canvas owns key events, so focus it once the session is up
+    // and typing works without a click. A first-run hint says where keys go
+    // and how to get them back.
+    if (DESKTOP) {
+      setTimeout(() => { try { rfb.focus(); } catch (_) {} }, 250);
+      if (!store.get('deskHint', '')) {
+        store.set('deskHint', '1');
+        setTimeout(() => status('Typing goes to the desktop · Esc closes menus · Keys sends Ctrl+Alt+Del'), 700);
+      }
+    }
     // re-apply once the first framebuffer has laid out (fill-mode base zoom,
     // remote-resize request) and again for slow links
     setTimeout(applyVpMode, 1200);
@@ -425,9 +669,9 @@ function connect(){
         $('ovBtn').style.display = '';
       }
     } else {
-      status('Connection lost – reconnecting…', true);
-      if (!audioOnlyOn()) reconnectTimer = setTimeout(connect, reconnectDelay);
-      reconnectDelay = Math.min(reconnectDelay * 2, 15000);
+      status(offline ? 'No network – waiting for a connection…'
+                     : 'Connection lost – reconnecting…', true);
+      if (!audioOnlyOn()) scheduleReconnect();
     }
   });
   rfb.addEventListener('credentialsrequired', () =>
@@ -441,6 +685,20 @@ function connect(){
 $('ovBtn').addEventListener('click', () => { reconnectDelay = 1000; connect(); });
 $('reconnectBtn').addEventListener('click', () => { userDisconnected = false; closeSheets(); connect(); });
 
+/* PWA shortcuts: /?shortcut=apps|keys|files opens that surface once. */
+let shortcutRan = false;
+function runShortcut(){
+  if (shortcutRan) return;
+  const sc = readVar('shortcut', '');
+  if (!sc) return;
+  shortcutRan = true;
+  setTimeout(() => {
+    if (sc === 'apps') $('bApps').click();
+    else if (sc === 'keys') $('bKeys').click();
+    else if (sc === 'files') $('bFiles').click();
+  }, 500);
+}
+
 /* ------------------------------------------------------------------ *
  *  Touch layer (init once, survives reconnects)                       *
  * ------------------------------------------------------------------ */
@@ -450,8 +708,12 @@ function initTouchOnce(){
   try {
     initTouch({
       rfb, screenEl, appEl, status, $,
-      menu: $('shMore'),           // touch settings get appended to the More sheet
-      keyboardButton: $('bKeys'),  // toolbar button toggles the mobile keyboard
+      menu: $('inputHost'),        // touch settings are appended to the Input panel
+      // phones: the toolbar Keys button drives the soft-keyboard bridge.
+      // desktop: hardware keys already work, so bKeys opens the send-combo
+      // palette instead (bound below) and touch.js must not bind it twice.
+      keyboardButton: DESKTOP ? null : $('bKeys'),
+      desktop: DESKTOP,
       t: i18nT,                    // localized labels for touch settings (#54)
       vpInfo: updateVpInfo,        // keep the zoom indicator live (#42)
       onModeChange: paintTouchBtn, // sync the toolbar toggle (#41)
@@ -525,10 +787,20 @@ async function pingHealth(){
         return;
       }
     } catch (_) {}
+    healthFails = 0;
     setQuality(rttMs < 300 ? 'good' : rttMs < 1000 ? 'fair' : 'poor');
   } catch (_) {
     rttMs = null;
+    healthFails++;
     setQuality('down');
+    // Two consecutive HTTP failures while the websocket still claims to be
+    // open means the socket is very likely half-open (phone slept, NAT
+    // expired, carrier changed). HTTP is a different TCP connection, so it
+    // is the only signal we have without a websocket-level ping.
+    if (healthFails >= 2 && connected && !offline) {
+      lastDropReason = 'health check failed';
+      try { rfb?.disconnect(); } catch (_) {}
+    }
   }
   updateConnBox();
 }
@@ -542,6 +814,20 @@ function updateConnBox(){
   $('connVersion').textContent = serverVersion;
   $('connReason').textContent = lastDropReason;
   $('connUA').textContent = navigator.userAgent;
+  if ($('connTransport')) {
+    const cu = !!(rfb && rfb._enabledContinuousUpdates);
+    const piped = !cu && store.get('pipe', '1') === '1' && rttMs !== null && rttMs > 150;
+    $('connTransport').textContent = !connected ? '—'
+      : (cu ? 'push (continuous)' : (piped ? 'pull (2 in flight)' : 'pull'));
+  }
+  if ($('connFps')) {
+    $('connFps').textContent = connected ? `${perf.fps} fps · ${perf.kbps} KiB/s` : '—';
+    const age = perf.lastUpdate ? Math.round((performance.now() - perf.lastUpdate) / 1000) : null;
+    $('connAge').textContent = connected ? (age === null ? 'no frame yet' : `${age}s ago`)
+                                         : (pausedHidden ? 'paused (hidden)' : '—');
+    $('connQueue').textContent = String(perf.queue);
+  }
+  paintDiag();
 }
 function startPing(){ clearInterval(pingTimer); pingHealth(); pingTimer = setInterval(pingHealth, 5000); }
 function stopPing(){ clearInterval(pingTimer); pingTimer = null; setQuality('down'); }
@@ -609,7 +895,9 @@ paintOrient();
 /* ------------------------------------------------------------------ *
  *  Sheets + toolbar                                                   *
  * ------------------------------------------------------------------ */
-const sheets = [$('shApps'), $('shWins'), $('shAudio'), $('shMore'), $('shStore'), $('shFiles'), $('shPreview')];
+const sheets = [$('shApps'), $('shWins'), $('shAudio'), $('shMore'), $('shDisplay'),
+                $('shInput'), $('shKeys'), $('shSystem'), $('shSec'), $('shStore'),
+                $('shFiles'), $('shPreview')];
 let statsTimer = null;
 let lastFocused = null;
 // #53: keyboard/switch users get focus moved into an opened sheet and
@@ -678,128 +966,22 @@ $('bAudio').addEventListener('click', () => {
   meterStart();       // #103
 });
 $('bFiles').addEventListener('click', () => { openSheet($('shFiles')); loadFiles(); });
-/* ------------------------------------------------------------------ *
- *  WebRTC transport (#137, opt-in): framebuffer video + desktop audio
- *  as real media tracks — the browser's GPU decodes them. The noVNC
- *  websocket stays connected and keeps carrying input; its canvas is
- *  hidden while the video track is live.                               *
- * ------------------------------------------------------------------ */
-let rtcPc = null;
-const rtcVideo = $('rtcVideo');
-
-async function rtcStart(){
-  if (rtcPc) return;
-  $('rtcNote').textContent = 'starting…';
-  try {
-    // ICE servers (TURN included) come from the server so the relay
-    // credentials never ship inside the JS bundle (#137)
-    let iceServers = [{ urls: 'stun:stun.l.google.com:19302' }];
-    try {
-      const cr = await fetch('/api/webrtc/config');
-      if (cr.ok) {
-        const cj = await cr.json();
-        if (cj.iceServers && cj.iceServers.length) iceServers = cj.iceServers;
-      }
-    } catch (_) {}
-    rtcPc = new RTCPeerConnection({ iceServers });
-    rtcPc.addTransceiver('audio', { direction: 'recvonly' });
-    rtcPc.addTransceiver('video', { direction: 'recvonly' });
-    rtcPc.ontrack = e => {
-      if (e.track.kind === 'video') {
-        rtcVideo.srcObject = e.streams[0];
-        rtcVideo.hidden = false;
-      } else if (e.track.kind === 'audio') {
-        const a = new Audio();
-        a.srcObject = e.streams[0];
-        a.autoplay = true;
-        a.dataset.rtc = '1';
-        document.body.append(a);
-      }
-    };
-    rtcPc.onconnectionstatechange = () => {
-      const state = rtcPc?.connectionState || 'closed';
-      $('rtcNote').textContent = `WebRTC: ${state}`;
-      fetch('/api/webrtc/ice-state', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ice:rtcPc?.iceConnectionState||'closed',peer:state})}).catch(()=>{});
-      if (state === 'connected') status('WebRTC connected — hardware video decode active');
-      if (['failed', 'closed', 'disconnected'].includes(rtcPc.connectionState)) {
-        status('WebRTC connection failed — falling back to the canvas', true);
-        rtcStop({keepNote: true});
-        $('rtcNote').textContent = `WebRTC ${state}; canvas fallback active`;
-      }
-    };
-    rtcPc.oniceconnectionstatechange = () => {
-      if (rtcPc) {
-        const ice=rtcPc.iceConnectionState;
-        $('rtcNote').textContent = `ICE: ${ice}`;
-        fetch('/api/webrtc/ice-state', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ice,peer:rtcPc.connectionState})}).catch(()=>{});
-      }
-    };
-    const offer = await rtcPc.createOffer();
-    await rtcPc.setLocalDescription(offer);
-    // The offer is unusable for a browser behind NAT until ICE candidates
-    // have been gathered. Do not signal an empty-candidate SDP; trickle ICE
-    // is not implemented by this simple HTTP offer/answer endpoint.
-    if (rtcPc.iceGatheringState !== 'complete') {
-      await new Promise((resolve, reject) => {
-        // A short grace: if STUN is slow or blocked we still send the host
-        // candidates we have; the connection state will name the failure.
-        const timer = setTimeout(() => resolve(), 4000);
-        const done = () => {
-          if (rtcPc && rtcPc.iceGatheringState === 'complete') {
-            clearTimeout(timer);
-            rtcPc.removeEventListener('icegatheringstatechange', done);
-            resolve();
-          }
-        };
-        rtcPc.addEventListener('icegatheringstatechange', done);
-        done();
-      });
-    }
-    const r = await fetch('/api/webrtc/offer', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sdp: rtcPc.localDescription.sdp, type: rtcPc.localDescription.type }),
-    });
-    const j = await r.json();
-    if (!j.ok) throw new Error(j.error || 'signalling failed');
-    await rtcPc.setRemoteDescription({ type: j.type, sdp: j.sdp });
-    $('rtcChk').checked = true;
-    $('rtcNote').textContent = 'WebRTC active — hardware decode';
-  } catch (e) {
-    status('WebRTC: ' + (e.message || e), true);
-    $('rtcNote').textContent = 'unavailable: ' + (e.message || e);
-    rtcStop({keepNote: true});
-  }
-}
-
-function rtcStop(opts){
-  opts = opts || {};
-  if (rtcPc) { try { rtcPc.close(); } catch(_) {} rtcPc = null; }
-  rtcVideo.srcObject = null;
-  rtcVideo.hidden = true;
-  document.querySelectorAll('audio[data-rtc]').forEach(a => a.remove());
-  $('rtcChk').checked = false;
-  const note = $('rtcNote');
-  if (note && !opts.keepNote) note.textContent = '';
-}
-
-function rtcRefreshNote(){
-  $('rtcChk').checked = store.get('rtc', '') === '1';
-}
-
-$('rtcChk').addEventListener('change', e => {
-  if (e.target.checked) { store.set('rtc', '1'); rtcStart(); }
-  else { store.del('rtc'); rtcStop(); }
-});
-
-$('bMore').addEventListener('click', () => {
-  openSheet($('shMore'));
+function openSystemSheet(){
+  openSheet($('shSystem'));
   loadClipHistory();
   loadStats();
   updateConnBox();
+  refreshViewers();
   paintBarCust();
-  rtcRefreshNote();
+  if (typeof clipPollStart === 'function') clipPollStart();
+  if (statsTimer) clearInterval(statsTimer);
+  statsTimer = setInterval(() => { loadStats(); updateConnBox(); }, 3000);
+}
 
+function openDisplaySheet(){
+  openSheet($('shDisplay'));
+  paintQualityUI();
+  updateVpInfo();
   // geometry state refresh while open (#76)
   fetch('/api/geometry', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
     .then(r => r.json())
@@ -808,10 +990,138 @@ $('bMore').addEventListener('click', () => {
       $('geoNote').textContent = (j.apps || 0) + ' app(s) have remembered geometry.';
     })
     .catch(() => {});
-  if (typeof clipPollStart === 'function') clipPollStart();
-  if (statsTimer) clearInterval(statsTimer);
-  statsTimer = setInterval(() => { loadStats(); updateConnBox(); }, 3000);
+}
+
+$('bMore').addEventListener('click', () => openSheet($('shMore')));
+
+/* Menu hub: focused panels instead of one long scroll. Audio/Store/Security
+   reuse their toolbar activators so their load/poll logic is unchanged. */
+document.querySelectorAll('.hubtile[data-sheet]').forEach(b => {
+  b.addEventListener('click', () => {
+    const target = b.dataset.sheet;
+    if (target === 'shAudio') return $('bAudio').click();
+    if (target === 'shStore') return $('bStore').click();
+    if (target === 'shSec') return $('bSec').click();
+    if (target === 'shSystem') return openSystemSheet();
+    if (target === 'shDisplay') return openDisplaySheet();
+    openSheet($(target));
+  });
 });
+document.querySelectorAll('.sheet [data-back]').forEach(b =>
+  b.addEventListener('click', () => openSheet($('shMore'))));
+$('menuClose').addEventListener('click', closeSheets);
+$('qFull').addEventListener('click', () => $('bFull').click());
+$('qReconnect').addEventListener('click', () => $('reconnectBtn').click());
+
+/* ------------------------------------------------------------------ *
+ *  Desktop keyboard palette                                           *
+ *  A browser keeps some combinations for itself (Ctrl+Alt+Del,         *
+ *  Alt+Tab, Super, PrintScreen). These buttons send them as VNC key    *
+ *  events, so they reach the remote desktop instead of the host        *
+ *  browser/OS.                                                        *
+ * ------------------------------------------------------------------ */
+const KEY_COMBOS = [
+  ['Ctrl+Alt+Del', 'Ctrl+Alt+Delete', 'Task manager / unlock', true],
+  ['Alt+Tab', 'Alt+Tab', 'Switch window'],
+  ['Alt+F4', 'Alt+F4', 'Close window'],
+  ['Super', 'Meta', 'Activities / start menu'],
+  ['Ctrl+Alt+←', 'Ctrl+Alt+ArrowLeft', 'Previous workspace'],
+  ['Ctrl+Alt+→', 'Ctrl+Alt+ArrowRight', 'Next workspace'],
+  ['Print Screen', 'PrintScreen', 'Screenshot'],
+  ['Esc', 'Escape', 'Escape'],
+  ['Tab', 'Tab', 'Tab'],
+];
+
+function buildKeysPalette(){
+  const g = $('keysGrid');
+  if (!g || g.dataset.built) return;
+  g.dataset.built = '1';
+  for (const [label, keys, hint, primary] of KEY_COMBOS) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = label;
+    b.title = hint;
+    b.dataset.keys = keys;
+    if (primary) b.className = 'primary';
+    b.addEventListener('click', () => {
+      if (!window.__touch || !window.__touch.pressKeys) { status('Keyboard not ready yet', true); return; }
+      window.__touch.pressKeys(keys);
+      status('Sent ' + label);
+    });
+    g.appendChild(b);
+  }
+}
+
+function openKeysSheet(){
+  buildKeysPalette();
+  openSheet($('shKeys'));
+  setTimeout(() => { try { $('keysText').focus({ preventScroll: true }); } catch (_) {} }, 150);
+}
+
+// Shared by the Keys panel and the Ctrl+Shift+V shortcut: send host text to
+// the focused remote window. Newlines go as a clipboard paste because a
+// simulated Return would submit the line in chat apps rather than insert it.
+async function sendTextToDesktop(text){
+  if (!text) return false;
+  if (text.length > 100000) { status('Text is too long (100,000 character limit)', true); return false; }
+  const mode = /[\r\n]/.test(text) ? 'clipboard' : 'auto';
+  try {
+    const r = await fetch('/api/paste', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, mode }),
+    });
+    const j = await r.json();
+    if (!r.ok || !j.ok) throw new Error(j.error || `HTTP ${r.status}`);
+    status('Sent ' + text.length + ' characters to the desktop');
+    return true;
+  } catch (e) { status('Sending text failed: ' + (e.message || e), true); return false; }
+}
+
+if (DESKTOP) {
+  $('bKeys').addEventListener('click', openKeysSheet);
+
+  $('keysSend').addEventListener('click', async () => {
+    const el = $('keysText');
+    if (!el.value) { el.focus(); return; }
+    const text = el.value;
+    if (await sendTextToDesktop(text)) { el.value = ''; closeSheets(); }
+  });
+  $('keysText').addEventListener('keydown', e => {
+    if (e.key === 'Enter') { e.preventDefault(); $('keysSend').click(); }
+  });
+  $('keysPaste').addEventListener('click', () => $('pasteToBtn').click());
+  $('keysRelease').addEventListener('click', () => {
+    if (window.__touch && window.__touch.release) window.__touch.release();
+    status('Keyboard released — click the desktop to type again');
+  });
+  $('keysFull').addEventListener('click', () => $('bFull').click());
+
+  // Ctrl/Cmd+Shift+V pastes this computer's clipboard straight into the remote
+  // window. Plain Ctrl+V is deliberately left alone so copy/paste *inside* the
+  // remote desktop keeps using the remote clipboard.
+  window.addEventListener('keydown', e => {
+    if (!(e.shiftKey && (e.ctrlKey || e.metaKey) && !e.altKey &&
+          (e.key === 'V' || e.key === 'v'))) return;
+    e.preventDefault();
+    e.stopPropagation();
+    navigator.clipboard.readText().then(t => {
+      if (!t) { status('Clipboard is empty', true); return; }
+      sendTextToDesktop(t);
+    }).catch(() => status('Clipboard blocked — use Keys → Paste clipboard', true));
+  }, true);
+}
+
+/* Escape closes an open panel. Registered in the capture phase so it works
+   even while the canvas (which sends Esc to the remote) has focus — we only
+   act when a menu is actually open, otherwise Esc belongs to the desktop. */
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape') return;
+  if (!document.querySelector('.sheet.show')) return;
+  e.preventDefault();
+  e.stopPropagation();
+  closeSheets();
+}, true);
+
 $('bFull').addEventListener('click', async () => {
   try {
     if (document.fullscreenElement) await document.exitFullscreen();
@@ -1707,15 +2017,111 @@ $('navMinus').addEventListener('click', () => stepNav(-4));
 $('navPlus').addEventListener('click', () => stepNav(4));
 $('side').value = store.get('side', 'auto');
 $('side').addEventListener('change', e => { store.set('side', e.target.value); relayout(); });
-$('dw').value = store.get('dw', '0');
-$('dw').addEventListener('change', e => { store.set('dw', e.target.value); matchDesktop(true); });
-$('quality').value = store.get('quality', '6');
-$('qualityVal').textContent = $('quality').value;
-$('quality').addEventListener('input', e => {
-  $('qualityVal').textContent = e.target.value;
-  if (rfb) rfb.qualityLevel = parseInt(e.target.value, 10);
-  store.set('quality', e.target.value);
+$('dw').value = String(manualWidth());
+$('dw').addEventListener('change', e => {
+  const v = e.target.value;
+  // remembered per device class: a phone width is not a tablet width
+  if (v === '0') store.del(dwStoreKey()); else store.set(dwStoreKey(), v);
+  status(v === '0' ? 'Desktop width: auto' : `Desktop width: ${v}`);
+  matchDesktop(true);
 });
+
+async function refreshViewers(){
+  try {
+    const r = await fetch('/api/vnc/clients', { cache: 'no-store' });
+    if (!r.ok) return;
+    const j = await r.json();
+    viewers = { n: (j.count | 0) || 1, t: Date.now() };
+    if ($('connViewers')) {
+      $('connViewers').textContent = j.count <= 1 ? '1 (you)' : `${j.count} (you + ${j.count - 1})`;
+    }
+  } catch (_) {}
+}
+/* ------------------------------------------------------------------ *
+ *  Adaptive stream quality (Phase 2, docs/MOBILE.md)                  *
+ *  Both levels are live SetEncodings pseudo-encodings: changing them  *
+ *  costs a settings message, never a reconnect.                       *
+ * ------------------------------------------------------------------ */
+const AQ = { on: false, q: 6, c: 4, base: 6, changed: 0, bad: 0, good: 0 };
+
+function qualityCeiling(){ return parseInt(store.get('quality', '6'), 10); }
+
+function linkTier(){
+  const c = navigator.connection || {};
+  if (c.saveData) return { q: 4, c: 6 };           // data saver
+  const t = String(c.effectiveType || '');
+  if (t.indexOf('2g') >= 0) return { q: 3, c: 7 };
+  if (t.indexOf('3g') >= 0) return { q: 4, c: 6 };
+  return { q: 6, c: 4 };
+}
+
+function paintQualityUI(){
+  if (!$('quality')) return;
+  $('quality').value = qualityCeiling();
+  $('quality').disabled = AQ.on;
+  $('qualityVal').textContent = qualityCeiling();
+  if ($('qAuto')) $('qAuto').checked = AQ.on;
+  if ($('qTier')) $('qTier').textContent = AQ.on ? `q${AQ.q} · c${AQ.c}` : '';
+}
+
+function applyQuality(){
+  if (rfb) {
+    if (AQ.on) { rfb.qualityLevel = AQ.q; rfb.compressionLevel = AQ.c; }
+    else { rfb.qualityLevel = qualityCeiling(); rfb.compressionLevel = 2; }
+  }
+  paintQualityUI();
+}
+
+function autoQualityStart(){
+  AQ.on = true;
+  AQ.base = qualityCeiling();
+  const t = linkTier();
+  AQ.q = Math.min(t.q, AQ.base);
+  AQ.c = t.c;
+  AQ.changed = Date.now(); AQ.bad = 0; AQ.good = 0;
+  applyQuality();
+}
+function autoQualityStop(){ AQ.on = false; applyQuality(); }
+
+setInterval(() => {
+  if (!AQ.on || !connected || document.hidden) return;
+  if (rttMs === null) return;
+  if (Date.now() - AQ.changed < 6000) return;      // settle after a change
+  if (perf.kbps < 8) { AQ.bad = 0; AQ.good = 0; return; }   // idle: no evidence
+  const bad = rttMs > 600 || perf.queue >= 3;
+  const good = rttMs < 250 && perf.queue <= 1 && perf.kbps < 250;
+  AQ.bad = bad ? AQ.bad + 1 : 0;
+  AQ.good = good ? AQ.good + 1 : 0;
+  if (AQ.bad >= 2 && (AQ.q > 3 || AQ.c < 7)) {
+    // degrade fast when the link hurts
+    AQ.q = Math.max(3, AQ.q - 1);
+    AQ.c = Math.min(7, AQ.c + 1);
+    AQ.changed = Date.now(); AQ.bad = 0; AQ.good = 0;
+    applyQuality();
+    status(`Quality → q${AQ.q} (auto)`);
+  } else if (AQ.good >= 3 && (AQ.q < AQ.base || AQ.c > 4)) {
+    // recover slowly, never above the user's manual ceiling
+    AQ.c = Math.max(4, AQ.c - 1);
+    if (AQ.q < AQ.base) AQ.q += 1;
+    AQ.changed = Date.now(); AQ.bad = 0; AQ.good = 0;
+    applyQuality();
+  }
+}, 3000);
+
+$('quality').addEventListener('input', e => {
+  const v = parseInt(e.target.value, 10);
+  store.set('quality', String(v));
+  if (AQ.on) { AQ.on = false; store.set('qauto', '0'); }
+  if (rfb) rfb.qualityLevel = v;
+  paintQualityUI();
+});
+$('qAuto').addEventListener('change', e => {
+  store.set('qauto', e.target.checked ? '1' : '0');
+  if (e.target.checked) autoQualityStart(); else autoQualityStop();
+});
+$('pipeChk').checked = store.get('pipe', '1') === '1';
+$('pipeChk').addEventListener('change', e => store.set('pipe', e.target.checked ? '1' : '0'));
+if (store.get('qauto', '1') === '1') autoQualityStart(); else paintQualityUI();
 $('clipboardBtn').addEventListener('click', async () => {
   try { rfb.clipboardPasteFrom(await navigator.clipboard.readText()); status('Pasted to remote'); }
   catch (_) { status('Clipboard blocked', true); }
@@ -2641,6 +3047,15 @@ let actx = null, reader = null, audioRunning = false, nextTime = 0, carry = new 
 let audioEl = null, mseURL = null, pruneTimer = null, pcmAnalyser = null;
 let meterCtx = null, meterSrc = null, meterAn = null, meterTimer = null;
 let audioWant = false, lastOpusUrl = '', recSheetTimer = null, abrTimer = null, driftTimer = null;
+// Audio v2.6: exactly one stream at a time. Every entry point (the Start
+// button, the reconnect hook, visibilitychange, a codec change, the ABR
+// step) used to be able to call startAudio() while another start was still
+// awaiting its fetch, and each call opened its own capture. The server log
+// showed pairs of streams opened 1 s apart, most dying within 6 s — heard
+// as stutter that no amount of buffering could fix. `audioGen` makes a
+// stale reader stop touching globals it no longer owns.
+let audioGen = 0, audioStarting = false, audioRetryTimer = null, audioFailStreak = 0;
+let lastBrChange = 0;
 
 const postJSON = (u, d) => fetch(u, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(d || {}) }).then(r => r.json());
 
@@ -2659,6 +3074,7 @@ const audPref = { get: (k, d) => store.get('aud_' + k, d), set: (k, v) => store.
 const aStats = {
   underruns: 0, overruns: 0, resyncs: 0, undrunTick: 0, jitterMs: 0, bufMs: 0, targetMs: 300,
   chunks: 0, lastArrival: 0, level: 0, peak: 0, clipping: false, codec: '', bitrate: 0,
+  failStreak: 0, streamStart: 0,
 };
 
 const QUALITY_BITRATES = { low: 48, medium: 96, high: 160 };
@@ -2692,7 +3108,9 @@ function onChunkArrival(){
 }
 
 async function startAudio(){
-  if (audioRunning) return;
+  // one stream at a time: a second Start (or a retry racing the first one)
+  // must not open a second capture — see audioGen
+  if (audioRunning || audioStarting) return;
   // #100: unsupported browsers get actionable feedback, not silence — and
   // no fetch is made, so the server never spawns ffmpeg for them
   if (!AUDCAP.webaudio && !AUDCAP.mse) {
@@ -2704,8 +3122,14 @@ async function startAudio(){
     status(i18nT('audio.fallbackPcm', 'Opus/WebM is not supported here — falling back to raw PCM.'), true);
   }
   audioWant = true;
+  audPref.set('want', '1');
+  audioStarting = true;
   updateAudioBtn();
-  return $('audioCodec').value === 'opus' ? startOpus() : startPCM();
+  try {
+    return await ($('audioCodec').value === 'opus' ? startOpus() : startPCM());
+  } finally {
+    audioStarting = false;
+  }
 }
 
 function bufferedAheadMs(){
@@ -2716,6 +3140,7 @@ function bufferedAheadMs(){
 }
 
 async function startOpus(){
+  const gen = ++audioGen;
   try {
     audioEl = audioEl || new Audio();
     audioEl.volume = parseFloat($('audioVol').value);
@@ -2737,7 +3162,14 @@ async function startOpus(){
     audioRunning = true;
     updateAudioBtn();
     status('Audio streaming (Opus ' + wantBitrateK() + ' kbps)');
-    audioEl.play().catch(() => {});
+    audioEl.play().catch(err => {
+      // a blocked <audio> would otherwise sit there with a stream open and no
+      // sound, looking exactly like a broken server
+      if (err && err.name === 'NotAllowedError') {
+        status(i18nT('audio.tap', 'Tap anywhere to allow audio playback'), true);
+        stopAudio();
+      }
+    });
     let queue = [];
     sb.addEventListener('updateend', () => {
       if (!audioRunning) return;
@@ -2763,7 +3195,7 @@ async function startOpus(){
       try {
         for (;;) {
           const { value, done } = await reader.read();
-          if (done || !audioRunning) break;
+          if (done || gen !== audioGen || !audioRunning) break;
           if (!value || !value.length) continue;
           onChunkArrival();
           queue.push(value);
@@ -2771,23 +3203,51 @@ async function startOpus(){
           if (!sb.updating && queue.length) sb.appendBuffer(queue.shift());
         }
       } catch (_) {}
-      finally { streamDied(); }
+      finally { if (gen === audioGen) streamDied(); }
     })();
   } catch (e) {
-    audioRunning = false;
+    if (gen !== audioGen) return;          // a newer stream owns the state now
     stopAudio();
-    streamDied();
+    streamDied(true);
     status('Audio failed: ' + e.message, true);
   }
 }
 
-function streamDied(){
-  // #124: a lost stream (network switch, PulseAudio restart, server
-  // 503) becomes a visible retry state instead of silence
-  const was = audioRunning;
+/* Audio comes back by itself. The old behaviour — stop, show "press Retry",
+   wait for a human — is most of what "bad at handling audio" meant: every
+   hiccup became a manual step, and the reconnect hooks that tried to help
+   could race the fetch and open a second stream. */
+function scheduleAudioRetry(){
+  if (!audioWant || audioRunning) return;
+  clearTimeout(audioRetryTimer);
+  const delay = Math.min(10000, 800 * Math.pow(2, Math.min(4, aStats.failStreak)));
+  audioRetryTimer = setTimeout(() => {
+    if (audioWant && !audioRunning && !audioStarting) startAudio();
+  }, delay);
+}
+
+function streamDied(failed){
+  // #124: a lost stream (network switch, PulseAudio restart, server 503)
+  // recovers on its own, with backoff; the status line still says so
+  const was = failed !== undefined ? failed : audioRunning;
   audioRunning = false;
   updateAudioBtn();
-  if (audioWant && was) status(i18nT('audio.lost', 'Audio lost — press Retry (or Start) to reconnect.'), true);
+  if (!audioWant) return;
+  const lived = aStats.streamStart ? (performance.now() - aStats.streamStart) / 1000 : 0;
+  aStats.streamStart = 0;
+  if (lived > 10) aStats.failStreak = 0;     // a long healthy run resets the count
+  if (was) aStats.failStreak++;
+  // PCM is raw 1411 kbps: on a link that cannot carry it, retrying can never
+  // succeed. Opus at ~100 kbps can. Switch once, remember it.
+  if ($('audioCodec').value === 'pcm' && aStats.failStreak >= 3 && AUDCAP.mse) {
+    $('audioCodec').value = 'opus';
+    audPref.set('codec', 'opus');
+    aStats.failStreak = 0;
+    status(i18nT('audio.switchedOpus', 'Raw PCM keeps dropping on this link — switched to Opus (~100 kbps)'), true);
+    return scheduleAudioRetry();
+  }
+  if (was) status(i18nT('audio.reconnecting', 'Audio hiccup — reconnecting…'), true);
+  scheduleAudioRetry();
 }
 
 /* drift + jitter control (#99): nudge playbackRate and resync to the
@@ -2815,9 +3275,15 @@ function resyncOpus(count){
 }
 
 /* adaptive bitrate (#96): auto mode walks the bitrate tier with the
-   measured RTT and buffer occupancy; manual presets stay put */
+   measured RTT and buffer occupancy; manual presets stay put.
+   v2.6: a tier change restarts the stream, and each restart costs the
+   server a new ffmpeg plus ~1-2 s of silence. Walking 48 → 80 → 48 every
+   few seconds turned a slightly busy link into constant stutter, so changes
+   need evidence *and* a dwell time, and never move up while it is playing. */
+const ABR_DWELL_MS = 25000;
 function abrTick(){
   if (!audioRunning || audPref.get('q', 'auto') !== 'auto') { aStats.undrunTick = 0; return; }
+  if (Date.now() - lastBrChange < ABR_DWELL_MS) { aStats.undrunTick = 0; return; }
   const rtt = (typeof rttMs === 'number') ? rttMs : null;
   const br = wantBitrateK();
   const underruns = aStats.undrunTick; aStats.undrunTick = 0;
@@ -2825,25 +3291,40 @@ function abrTick(){
     if (br > 48) setAutoBr(Math.max(48, br - 32));
     return;
   }
-  if (rtt !== null && rtt < 300 && aStats.bufMs < aStats.targetMs * 1.5 && underruns === 0) {
-    if (br < 160) setAutoBr(Math.min(160, br + 32));
+  // Only step up after a long clean run — an up-step is also a restart, so it
+  // must be rare. Steady state stays where it is.
+  if (rtt !== null && rtt < 200 && aStats.bufMs < aStats.targetMs * 1.5 &&
+      underruns === 0 && br < 96 && Date.now() - lastBrChange > 300000) {
+    setAutoBr(Math.min(96, br + 32));
   }
 }
 function setAutoBr(k){
+  if (k === wantBitrateK()) return;               // nothing to change: don't restart
+  lastBrChange = Date.now();
   audPref.set('autoBr', String(k));
   paintBitrateNow();
   if (audioRunning && $('audioCodec').value === 'opus') { stopAudio(); startAudio(); }  // no page reload (#96)
 }
 
 async function startPCM(){
+  const gen = ++audioGen;
   try {
-    actx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: SR });
-    await actx.resume();
+    const ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: SR });
+    // A context created without a user gesture stays suspended forever, and
+    // awaiting resume() then hangs the whole start with no error — the tab
+    // just never plays. Fail visibly instead.
+    await Promise.race([
+      ctx.resume(),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('the browser will not start audio until you tap')), 2500)),
+    ]);
+    actx = ctx;
     const resp = await fetch('/api/audio.raw', { cache: 'no-store' });
     if (!resp.ok || !resp.body) throw new Error('HTTP ' + resp.status);
+    if (gen !== audioGen) { try { resp.body.cancel(); } catch (_) {} return; }
     reader = resp.body.getReader();
     carry = new Uint8Array(0);
     aStats.codec = 'pcm'; aStats.bitrate = 1411;
+    aStats.streamStart = performance.now();
     nextTime = actx.currentTime + aStats.targetMs / 1000;   // start buffered to the target (#99)
     audioRunning = true;
     updateAudioBtn();
@@ -2852,7 +3333,7 @@ async function startPCM(){
       try {
         for (;;) {
           const { value, done } = await reader.read();
-          if (done || !audioRunning) break;
+          if (done || gen !== audioGen || !audioRunning) break;
           if (!value || !value.length) continue;
           onChunkArrival();
           const merged = new Uint8Array(carry.length + value.length);
@@ -2880,10 +3361,13 @@ async function startPCM(){
           src.connect(gainNode);
           const now = actx.currentTime;
           const t = aStats.targetMs / 1000;
-          if (nextTime < now + 0.02) {                     // underrun (#99): re-buffer to the target
-            aStats.underruns++; aStats.undrunTick++;
-            aStats.targetMs = Math.min(800, aStats.targetMs + 120);
+          if (nextTime < now - 0.25) {                    // badly late (tab hidden, stall): rebuffer
+            aStats.overruns++;
             nextTime = now + t;
+          } else if (nextTime < now + 0.02) {             // a little late: play now, keep the
+            aStats.underruns++; aStats.undrunTick++;     // timeline. This used to jump a whole
+            aStats.targetMs = Math.min(600, aStats.targetMs + 60);   // target ahead — a hole
+            nextTime = now + 0.02;                       // in the music on every small hiccup
           }
           if (nextTime > now + t * 2.5) {                  // backlog (tab was hidden): drop (#99)
             aStats.overruns++;
@@ -2893,17 +3377,24 @@ async function startPCM(){
           nextTime += buf.duration;
         }
       } catch (_) {}
-      finally { streamDied(); }
+      finally { if (gen === audioGen) streamDied(); }
     })();
   } catch (e) {
-    audioRunning = false;
+    if (gen !== audioGen) return;
     stopAudio();
-    streamDied();
+    streamDied(true);
     status('Audio failed: ' + e.message, true);
   }
 }
 function stopAudio(explicit){
-  if (explicit) audioWant = false;
+  audioGen++;                            // any in-flight reader is stale now
+  clearTimeout(audioRetryTimer); audioRetryTimer = null;
+  aStats.streamStart = 0;
+  if (explicit) {
+    audioWant = false;
+    audPref.set('want', '0');
+    aStats.failStreak = 0;
+  }
   audioRunning = false;
   gainNode = null;
   try { reader && reader.cancel(); } catch(_) {}
@@ -3178,6 +3669,7 @@ $('audioTest').addEventListener('click', async () => {
   catch(_) { status('Test failed', true); }
 });
 $('audioCodec').addEventListener('change', () => {
+  audPref.set('codec', $('audioCodec').value);
   if (audioRunning) { stopAudio(); startAudio(); }
 });
 $('audioVol').addEventListener('input', e => {
@@ -3201,6 +3693,11 @@ $('audioBitrateCustom').addEventListener('change', e => {
 $('audioQuality').value = ['auto', 'low', 'medium', 'high', 'custom'].includes(audPref.get('q', 'auto')) ? audPref.get('q', 'auto') : 'auto';
 $('audioBitrateCustom').hidden = $('audioQuality').value !== 'custom';
 $('audioBitrateCustom').value = audPref.get('brc', '96');
+// the codec is a property of the link, not of the tab: remembering it stops a
+// reload (or a phone waking up) from reinstating 1411 kbps PCM on a connection
+// that already proved it cannot carry it
+const savedCodec = audPref.get('codec', '');
+if ((savedCodec === 'opus' && AUDCAP.mse) || savedCodec === 'pcm') $('audioCodec').value = savedCodec;
 paintBitrateNow();
 
 /* ---- audio-only mode (#98): framebuffer off, audio + clipboard on */
@@ -3227,6 +3724,21 @@ function setAudioOnly(on){
 }
 $('audioOnlyChk').addEventListener('change', e => setAudioOnly(e.target.checked));
 if (audioOnlyOn()) { $('overlay').classList.add('hide'); paintAudioOnly(); }
+
+/* Audio survives a reload. Anyone who pressed Start meant it; making them find
+   the Audio sheet again after every reconnect was half of "bad at handling
+   audio". A browser that needs a gesture refuses politely, and the first tap
+   on the page retries. */
+if (audPref.get('want', '0') === '1') {
+  audioWant = true;
+  updateAudioBtn();
+  const kick = () => { if (audioWant && !audioRunning && !audioStarting) startAudio(); };
+  setTimeout(kick, 1200);
+  document.addEventListener('pointerdown', function once() {
+    document.removeEventListener('pointerdown', once);
+    kick();
+  }, { once: true });
+}
 
 // mobile browsers auto-suspend audio contexts in background tabs (#124)
 document.addEventListener('visibilitychange', () => {
@@ -3259,24 +3771,9 @@ function wsURL(path){
   return (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + path;
 }
 
-// AudioWorklet source: getUserMedia -> Int16 PCM chunks (s16le/48 kHz/mono),
-// ~85 ms per chunk, ~96 kB/s upstream. Posted to the main thread over a
-// MessagePort; the WebSocket then carries the raw buffers.
-const MIC_WORKLET = `
-  class MicIn extends AudioWorkletProcessor {
-    constructor(){ super(); this.buf = new Int16Array(4096); this.n = 0; }
-    process(inputs){
-      const ch = inputs[0] && inputs[0][0];
-      if (!ch) return true;
-      for (let i = 0; i < ch.length; i++){
-        const s = Math.max(-1, Math.min(1, ch[i]));
-        this.buf[this.n++] = s < 0 ? s * 0x8000 : s * 0x7FFF;
-        if (this.n === this.buf.length){ this.port.postMessage(this.buf.slice(0)); this.n = 0; }
-      }
-      return true;
-    }
-  }
-  registerProcessor('mic-in', MicIn);`;
+// AudioWorklet processor lives in app/mic-worklet.js, served as a real file:
+// the CSP is script-src 'self' (#117) and refuses blob: worklet modules.
+const MIC_WORKLET_URL = '/app/mic-worklet.js';
 
 let micIn = null;   // { ws, actx, stream }
 let camIn = null;   // { ws, rec, stream }
@@ -3290,7 +3787,7 @@ async function startMicIn(){
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
     const actx = new AudioContext({ sampleRate: 48000 });
-    await actx.audioWorklet.addModule(URL.createObjectURL(new Blob([MIC_WORKLET], { type: 'application/javascript' })));
+    await actx.audioWorklet.addModule(MIC_WORKLET_URL);
     const node = new AudioWorkletNode(actx, 'mic-in');
     node.port.onmessage = e => { if (ws.readyState === 1) ws.send(e.data); };
     actx.createMediaStreamSource(stream).connect(node);  // never to destination: no local echo
@@ -3390,7 +3887,7 @@ setInterval(async () => {
 if ('serviceWorker' in navigator &&
     (window.isSecureContext || ['localhost', '127.0.0.1'].includes(location.hostname))) {
   addEventListener('load', () => {
-    navigator.serviceWorker.register('/sw.js?v=2.6.12').then(reg => {
+    navigator.serviceWorker.register('/sw.js?v=2.7.4').then(reg => {
       if (reg.waiting && navigator.serviceWorker.controller)
         status('App update ready — reload to apply');
       reg.addEventListener('updatefound', () => {
@@ -3428,9 +3925,12 @@ $('installBtn').addEventListener('click', async () => {
  *  First-run tour (#56): three cards, skip at every step, shown once  *
  * ------------------------------------------------------------------ */
 let tourStep = 0;
+// Desktop and touch use different copy: one describes trackpad gestures, the
+// other a real mouse, the docked toolbar and the Keys palette.
 function paintTour(){
-  $(`tourTitle`).textContent = i18nT('tour.title' + (tourStep + 1), '');
-  $('tourBody').textContent = i18nT('tour.body' + (tourStep + 1), '');
+  const pre = DESKTOP ? 'tour.desk' : 'tour.';
+  $(`tourTitle`).textContent = i18nT(pre + 'title' + (tourStep + 1), '');
+  $('tourBody').textContent = i18nT(pre + 'body' + (tourStep + 1), '');
   document.querySelectorAll('#tour .tourDots i').forEach((d, i) =>
     d.classList.toggle('on', i === tourStep));
   $('tourNext').textContent = tourStep < 2 ? i18nT('btn.next', 'Next') : i18nT('btn.done', 'Done');
@@ -3443,15 +3943,24 @@ $('tourNext').addEventListener('click', () => {
 $('tourSkip').addEventListener('click', endTour);
 $('tourReplay').addEventListener('click', () => { closeSheets(); showTour(); });
 $('tour').addEventListener('click', e => { if (e.target.id === 'tour') endTour(); });
-if (!store.get('tour', '')) setTimeout(showTour, 2500);
+// Desktop users get a working picture immediately; the tour is still
+// available from System → Replay intro tour.
+if (!store.get('tour', '') && !DESKTOP) setTimeout(showTour, 2500);
 
 /* ------------------------------------------------------------------ *
  *  Toolbar customization (#68): reorder, hide, restore                *
  * ------------------------------------------------------------------ */
-const BAR_DEFAULT = ['bApps', 'bWins', 'bStore', 'bKeys', 'bTouch', 'bAudio', 'bFiles', 'bFull', 'bMore'];
+// 6-button default; Store/Touch/Full stay available in the toolbar customizer
+const BAR_DEFAULT = ['bApps', 'bWins', 'bKeys', 'bAudio', 'bFiles', 'bFull', 'bMore',
+                     'bStore', 'bTouch'];
+// Fullscreen is worth a slot on a desktop dock (there is room); phones hide it
+// because the hub's quick action already covers it.
+const BAR_HIDE_DEFAULT = DESKTOP ? ['bStore', 'bTouch'] : ['bStore', 'bTouch', 'bFull'];
+const BAR_LAYOUT_V = '3';
 const BAR_LABELS = { bApps: 'bar.apps', bWins: 'bar.windows', bStore: 'bar.store', bKeys: 'bar.keys', bTouch: 'bar.touch',
                      bAudio: 'bar.audio', bFiles: 'bar.files', bFull: 'bar.full', bMore: 'bar.more' };
 function loadBarOrder(){
+  if (store.get('barLayout', '') !== BAR_LAYOUT_V) return BAR_DEFAULT.slice();
   let order;
   try { order = JSON.parse(store.get('barOrder', '') || 'null'); } catch (_) { order = null; }
   if (!Array.isArray(order)) order = [];
@@ -3460,6 +3969,7 @@ function loadBarOrder(){
   return order;
 }
 function loadBarHidden(){
+  if (store.get('barLayout', '') !== BAR_LAYOUT_V) return BAR_HIDE_DEFAULT.slice();
   let hidden;
   try { hidden = JSON.parse(store.get('barHidden', '') || 'null'); } catch (_) { hidden = null; }
   if (!Array.isArray(hidden)) hidden = [];
@@ -3469,6 +3979,7 @@ function loadBarHidden(){
 let barOrder = loadBarOrder();
 let barHidden = loadBarHidden();
 function saveBar(){
+  store.set('barLayout', BAR_LAYOUT_V);
   store.set('barOrder', JSON.stringify(barOrder));
   store.set('barHidden', JSON.stringify(barHidden));
 }
@@ -3524,7 +4035,7 @@ function paintBarCust(){
 }
 $('barReset').addEventListener('click', () => {
   barOrder = BAR_DEFAULT.slice();
-  barHidden = [];
+  barHidden = BAR_HIDE_DEFAULT.slice();
   saveBar(); paintBar(); paintBarCust();
   status('Toolbar restored');
 });

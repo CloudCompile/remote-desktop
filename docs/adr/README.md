@@ -13,3 +13,6 @@ reused.
 | [ADR-0004](ADR-0004-vendored-novnc-client.md) | Vendored noVNC client | Accepted |
 | [ADR-0005](ADR-0005-file-backed-state.md) | File-backed runtime state | Accepted |
 | [ADR-0006](ADR-0006-webrtc-media-transport.md) | WebRTC as the media transport: no-go for v2.x (#104) | Accepted |
+| [ADR-0007](0007-webrtc-transport.md) | WebRTC transport via aiortc (opt-in, #137) | Superseded by ADR-0008 |
+| [ADR-0008](0008-remove-webrtc-transport.md) | Remove the WebRTC transport | Accepted |
+| [ADR-0009](0009-desktop-shell.md) | A separate desktop shell next to the phone shell | Accepted |

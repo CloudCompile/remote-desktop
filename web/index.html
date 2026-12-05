@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="app-version" content="2.6.12">
+<meta name="app-version" content="2.7.4">
 <meta name="apple-mobile-web-app-title" content="Remote">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="theme-color" content="#161616">
@@ -118,6 +118,19 @@
   .sheet::before{content:'';position:sticky;top:0;display:block;margin:-4px auto 8px;width:44px;height:4px;
                  border-radius:2px;background:var(--grip)}
   .sheet h3{font-size:13px;color:var(--muted);margin:8px 0 10px;text-transform:uppercase;letter-spacing:.08em}
+  /* menu hub: a sheet header with back/close, large destination tiles */
+  .sheethead{display:flex;align-items:center;gap:8px;margin:0 0 10px}
+  .sheethead h3{flex:1;margin:0}
+  .sheet .sheethead button{flex:0 0 40px;min-width:40px;min-height:36px;padding:0;font-size:15px;
+                    background:var(--card2);color:var(--fg);border:0;border-radius:10px}
+  .hubgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px;margin:2px 0 12px}
+  .hubtile{min-height:78px!important;display:flex;flex-direction:column;align-items:flex-start;
+           justify-content:center;gap:3px;text-align:left;padding:10px 12px!important;background:var(--card)!important}
+  .hubtile b{font-size:14px;font-weight:600}
+  .hubtile small{color:var(--muted);font-size:11px;line-height:1.25;white-space:normal}
+  .quickrow{display:flex;gap:8px}
+  .quickrow button{flex:1;min-height:44px;background:var(--card2);color:var(--fg);border:0;
+                   border-radius:10px;font-size:13px}
   .sheet .row{display:flex;gap:8px;margin-bottom:8px;flex-wrap:wrap;align-items:center}
   .sheet .row[hidden]{display:none}
   .sheet button,.sheet select,.sheet input[type=text]{flex:1 1 auto;min-height:44px;border:0;border-radius:10px;
@@ -275,9 +288,88 @@
   }
   /* tablet landscape (#52): sheets become centered side panels */
   @media (orientation: landscape) and (min-width: 640px){
-    .sheet{max-width:560px;left:50%;right:auto;margin-right:0;transform:translate(-50%,-105%)}
-    .sheet.show{transform:translate(-50%,0)}
+    /* width is explicit: with left:50% and right:auto an auto width would
+       shrink to the content and leave a narrow column on a tablet */
+    html:not(.desktop) .sheet{width:min(560px,94vw);box-sizing:border-box;max-width:560px;
+                              left:50%;right:auto;margin-right:0;transform:translate(-50%,-105%)}
+    html:not(.desktop) .sheet.show{transform:translate(-50%,0)}
   }
+
+  /* ------------------------------------------------------------------ *
+   *  Desktop shell (fine pointer + hover): docked toolbar, dialog menus *
+   * ------------------------------------------------------------------ */
+  html.desktop{--dock:64px}
+  /* the dock is real chrome, not an overlay: the canvas host ends above it so
+     the remote desktop is never covered by the toolbar */
+  html.desktop #screen{bottom:var(--dock)}
+  html.desktop #bar{
+    left:0;right:0;bottom:0;height:var(--dock);display:flex;justify-content:center;align-items:center;
+    gap:4px;padding:0 10px;background:var(--sheet);background-image:none;
+    border-top:1px solid var(--line);box-shadow:0 -2px 14px rgba(0,0,0,.35);
+    pointer-events:auto;opacity:1;transform:none;transition:none;
+    overflow-x:auto;overflow-y:hidden;scrollbar-width:none}
+  html.desktop #bar::-webkit-scrollbar{display:none}
+  html.desktop #bar.hidden{opacity:1;transform:none;pointer-events:auto;display:flex}
+  html.desktop #bar button{flex:0 0 auto;min-width:66px;min-height:52px;background:transparent;
+    border-radius:10px;color:var(--muted);font-size:11px;gap:3px}
+  html.desktop #bar button:hover{background:var(--card2);color:var(--fg)}
+  html.desktop #bar button.on{background:var(--accent);color:var(--accent-fg)}
+  html.desktop #bar button svg{width:20px;height:20px}
+  html.desktop #barHandle{display:none!important}
+  /* desktop: status lives at the top so dialog menus and the dock never hide it */
+  html.desktop #status{top:10px;bottom:auto;z-index:60;max-width:min(680px,90vw)}
+  html.desktop #toast{bottom:calc(var(--dock) + 18px)}
+  html.desktop #extraKeys{bottom:var(--dock)}
+
+  /* menus become centered dialogs, not top sheets */
+  html.desktop .sheet{
+    left:50%;right:auto;top:50%;margin:0;width:min(700px,94vw);box-sizing:border-box;
+    max-height:min(86vh,920px);border-radius:16px;padding:20px 22px 22px;
+    transform:translate(-50%,-46%) scale(.985);opacity:0;pointer-events:none;
+    box-shadow:0 26px 80px rgba(0,0,0,.6);transition:transform .16s ease-out,opacity .16s}
+  html.desktop .sheet.show{transform:translate(-50%,-50%) scale(1);opacity:1;pointer-events:auto}
+  html.desktop .sheet::before{display:none}
+  html.desktop .sheet h3{margin-top:2px}
+  html.desktop .sheethead{margin:0 0 14px}
+  html.desktop .sheet .sheethead button{flex:0 0 36px;min-width:36px;min-height:32px;font-size:14px}
+  html.desktop .hubgrid{grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:10px}
+  html.desktop .hubtile{min-height:84px!important}
+  html.desktop .hubtile:hover{outline:1px solid var(--accent);outline-offset:-1px;background:var(--card2)!important}
+  html.desktop .sheet .row{flex-wrap:wrap;margin-bottom:10px}
+  /* desktop rows read left-to-right: label, then the control, on one line */
+  html.desktop .sheet .row > label{flex:1 1 200px;padding-top:0;font-size:12.5px}
+  html.desktop .sheet .row > .check{order:-1;flex:0 0 auto;min-height:0;background:transparent;padding:0 2px}
+  html.desktop .sheet input[type=checkbox]{width:18px;height:18px;min-height:0;flex:0 0 18px;
+    accent-color:var(--accent);border-radius:4px}
+  html.desktop .sheet input[type=range]{flex:1 1 220px}
+  html.desktop .sheet .val{flex:0 0 52px}
+  html.desktop .sheet select{flex:0 1 260px;min-height:38px}
+  html.desktop .sheet button{min-height:40px}
+  html.desktop .sheet .row > button{flex:0 1 auto;min-width:150px}
+  html.desktop .sheet .seg{flex:1 1 100%;max-width:460px}
+  html.desktop .sheet .row > input[type=text]{flex:1 1 auto}
+  html.desktop .sheet button,.sheet select,.sheet input{cursor:pointer}
+  html.desktop .sheet input[type=text]{cursor:text}
+  html.desktop button:not(:disabled),html.desktop select,html.desktop label[for]{cursor:pointer}
+  html.desktop .sheet button:hover:not(:disabled),html.desktop .appgrid button:hover:not(:disabled),
+  html.desktop .wingrid button:hover,html.desktop .frow button:hover,html.desktop .cliprow button:hover,
+  html.desktop .chips button:hover,html.desktop .quickrow button:hover{filter:brightness(1.2)}
+  html.desktop .strow button:hover:not(:disabled){filter:brightness(1.2)}
+  html.desktop .sheet::-webkit-scrollbar{width:10px}
+  html.desktop .sheet::-webkit-scrollbar-track{background:transparent}
+  html.desktop .sheet::-webkit-scrollbar-thumb{background:var(--card2);border-radius:5px;
+    border:2px solid var(--sheet)}
+  html.desktop #storeList::-webkit-scrollbar,html.desktop #clipList::-webkit-scrollbar{width:8px}
+  html.desktop #storeList::-webkit-scrollbar-thumb,html.desktop #clipList::-webkit-scrollbar-thumb{
+    background:var(--card2);border-radius:4px}
+  /* keyboard palette (desktop Keys button) */
+  #keysGrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px;margin-bottom:10px}
+  #keysGrid button{min-height:42px;background:var(--card2);font-size:13px;white-space:nowrap;
+    overflow:hidden;text-overflow:ellipsis;padding:0 10px}
+  #keysGrid button.primary{background:var(--accent);color:var(--accent-fg)}
+  html:not(.desktop) #shKeys .desktop-only{display:none}
+  .kbd{border:1px solid var(--line);border-bottom-width:2px;border-radius:5px;padding:1px 5px;
+       font-size:11px;font-family:ui-monospace,monospace;color:var(--fg);background:var(--card)}
     /* #121 confirm dialog: themed to match the sheet layer */
     #confirmScrim{position:fixed;inset:0;background:rgba(0,0,0,.55);backdrop-filter:blur(2px);z-index:80;display:flex;align-items:center;justify-content:center}
     /* the inline display:flex on the markup must never defeat [hidden] */
@@ -296,10 +388,6 @@
 <div id="probe"></div>
 <div id="app">
   <div id="screen"></div>
-  <!-- #137: WebRTC video track rendered over the noVNC canvas; the
-       websocket underneath keeps carrying input (hybrid transport) -->
-  <video id="rtcVideo" autoplay playsinline muted hidden
-         style="position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000;z-index:5"></video>
   <div id="status"></div>
 
   <button id="barHandle" class="hidden" type="button" title="Show controls" aria-label="Show controls">
@@ -523,15 +611,25 @@
     </div>
   </div>
 
-  <div class="sheet" id="shMore" role="dialog" aria-modal="true" aria-label="More settings">
-    <h3 data-i18n="sheet.system">System</h3>
-    <div id="statsBox" class="stats"><small style="color:#777">Loading stats…</small></div>
-    <hr>
-    <div class="row">
-      <button id="bSec" class="primary" data-i18n="more.security">Security &amp; account</button>
+  <div class="sheet" id="shMore" role="dialog" aria-modal="true" aria-label="Menu">
+    <div class="sheethead"><button id="menuClose" aria-label="Close menu" title="Close">✕</button><h3 data-i18n="menu.title">Menu</h3></div>
+    <div class="hubgrid">
+      <button class="hubtile" data-sheet="shDisplay"><b data-i18n="more.display">Display</b><small data-i18n="menu.displaySub">Size, zoom, theme, quality</small></button>
+      <button class="hubtile" data-sheet="shInput"><b data-i18n="menu.input">Input</b><small data-i18n="menu.inputSub">Trackpad, keys, gestures</small></button>
+      <button class="hubtile" data-sheet="shAudio"><b data-i18n="sheet.audio">Audio</b><small data-i18n="menu.audioSub">Volume, output, recording</small></button>
+      <button class="hubtile" data-sheet="shSystem"><b data-i18n="sheet.system">System</b><small data-i18n="menu.systemSub">Connection, clipboard, session</small></button>
+      <button class="hubtile" data-sheet="shStore"><b data-i18n="sheet.store">App store</b><small data-i18n="menu.storeSub">Install and update apps</small></button>
+      <button class="hubtile" data-sheet="shSec"><b data-i18n="more.security">Security &amp; account</b><small data-i18n="menu.secSub">Password, 2FA, devices</small></button>
     </div>
-    <hr>
-    <h3 data-i18n="more.display">Display</h3>
+    <div class="row"><label data-i18n="menu.quick">Quick actions</label></div>
+    <div class="quickrow">
+      <button id="qFull" data-i18n="bar.full">Fullscreen</button>
+      <button id="qReconnect" data-i18n="btn.reconnect">Reconnect</button>
+    </div>
+  </div>
+
+  <div class="sheet" id="shDisplay" role="dialog" aria-modal="true" aria-label="Display">
+    <div class="sheethead"><button data-back="1" aria-label="Back" title="Back">‹</button><h3 data-i18n="more.display">Display</h3></div>
     <div class="row">
       <button id="matchBtn" class="primary" data-i18n="more.match">Match desktop to screen</button>
     </div>
@@ -555,12 +653,37 @@
     </div>
     <div class="row"><label id="geoNote"></label></div>
     <hr>
-    <h3 data-i18n="more.webrtcH">Video transport (beta)</h3>
+    <h3 data-i18n="menu.sizeQuality">Desktop size &amp; quality</h3>
     <div class="row">
-      <div class="check"><input type="checkbox" id="rtcChk" aria-label="Decode video and audio over WebRTC"></div>
-      <label for="rtcChk" data-i18n="more.webrtcUse">WebRTC video &amp; audio (hardware decode)</label>
+      <label>Desktop width (text size)</label>
+      <select id="dw">
+        <option value="0">Auto</option>
+        <option value="800">800 – large text</option>
+        <option value="1000">1000</option>
+        <option value="1280">1280</option>
+        <option value="1600">1600 – small text</option>
+        <option value="1920">1920 – 1080p</option>
+        <option value="2560">2560 – 1440p</option>
+      </select>
     </div>
-    <div class="row"><label id="rtcNote" style="color:var(--muted)"></label></div>
+    <div class="row">
+      <label data-i18n="more.quality">Stream quality</label>
+      <input type="range" id="quality" min="0" max="9" step="1" value="6">
+      <span class="val" id="qualityVal">6</span>
+    </div>
+    <div class="row">
+      <div class="check"><input type="checkbox" id="qAuto" checked aria-label="Adapt quality to the link"></div>
+      <label for="qAuto" data-i18n="more.autoQuality">Auto (adapt to the link)</label>
+      <span class="val" id="qTier"></span>
+    </div>
+    <div class="row">
+      <div class="check"><input type="checkbox" id="pipeChk" checked aria-label="Keep an extra frame request in flight"></div>
+      <label for="pipeChk" data-i18n="more.pipeline">Extra frame request (high-latency links)</label>
+    </div>
+    <div class="row">
+      <label data-i18n="more.keepAwake">Keep screen awake</label>
+      <div class="check"><input type="checkbox" id="wake" checked></div>
+    </div>
     <hr>
     <h3 data-i18n="more.appearance">Appearance</h3>
     <div class="row">
@@ -582,57 +705,58 @@
       </select>
     </div>
     <hr>
-    <h3 data-i18n="more.connection">Connection</h3>
-    <div class="stats" id="connBox">
-      <div class="stat"><span class="lbl">RTT</span><span class="val" id="connRtt" style="flex:1;text-align:left">—</span></div>
-      <div class="stat"><span class="lbl">Reconnects</span><span class="val" id="connReconnects" style="flex:1;text-align:left">0</span></div>
-      <div class="stat"><span class="lbl">Viewport</span><span class="val" id="connViewport" style="flex:1;text-align:left">—</span></div>
-      <div class="stat"><span class="lbl">Server</span><span class="val" id="connVersion" style="flex:1;text-align:left">—</span></div>
-      <div class="stat"><span class="lbl">Last drop</span><span class="val" id="connReason" style="flex:1;text-align:left">—</span></div>
-      <div class="stat"><span class="lbl">Browser</span><span class="val" id="connUA" style="flex:1;text-align:left;word-break:break-all;white-space:normal;font-size:10.5px"></span></div>
-    </div>
-    <div class="row">
-      <label>Desktop width (text size)</label>
-      <select id="dw">
-        <option value="0">Auto</option>
-        <option value="800">800 – large text</option>
-        <option value="1000">1000</option>
-        <option value="1280">1280</option>
-        <option value="1600">1600 – small text</option>
-      </select>
-    </div>
-    <div class="row">
-      <label data-i18n="more.quality">Stream quality</label>
-      <input type="range" id="quality" min="0" max="9" step="1" value="6">
-      <span class="val" id="qualityVal">6</span>
-    </div>
-    <div class="row">
-      <label data-i18n="more.keepAwake">Keep screen awake</label>
-      <div class="check"><input type="checkbox" id="wake" checked></div>
-    </div>
-    <hr>
     <h3 data-i18n="more.orientation">Orientation</h3>
     <div class="row">
       <button id="orientBtn" aria-pressed="false">Lock landscape</button>
     </div>
     <div class="row"><label id="orientStatus"></label></div>
-    <hr>
-    <h3 data-i18n="more.toolbar">Toolbar</h3>
-    <div id="barCust"></div>
-    <div class="row"><button id="barReset" data-i18n="more.resetToolbar">Reset toolbar</button></div>
-    <hr>
-    <h3 data-i18n="more.edges">Screen edges</h3>
+  </div>
+
+  <div class="sheet" id="shInput" role="dialog" aria-modal="true" aria-label="Input">
+    <div class="sheethead"><button data-back="1" aria-label="Back" title="Back">‹</button><h3 data-i18n="menu.input">Input</h3></div>
+    <div id="inputHost"></div>
+  </div>
+
+  <div class="sheet" id="shKeys" role="dialog" aria-modal="true" aria-label="Keyboard">
+    <div class="sheethead"><button data-back="1" aria-label="Back" title="Back">‹</button><h3 data-i18n="keys.title">Keyboard</h3></div>
+    <div class="row"><label id="keysHint">Click the desktop once to type into it. Your browser keeps some combinations (Ctrl+Alt+Del, Alt+Tab, Super); the buttons below send them to the desktop instead.</label></div>
+    <div id="keysGrid"></div>
     <div class="row">
-      <label>Reserved edge for system nav bar (px · auto = none unless the OS overlays)</label>
-      <button class="step" id="navMinus" aria-label="Less edge reserve">−</button><span class="val" id="navVal">auto</span><button class="step" id="navPlus" aria-label="More edge reserve">+</button>
+      <input type="text" id="keysText" placeholder="Text to type into the desktop…" aria-label="Text to send to the desktop" enterkeyhint="send">
     </div>
     <div class="row">
-      <label>Nav bar side in landscape</label>
-      <select id="side">
-        <option value="auto">Auto</option><option value="right">Right</option><option value="left">Left</option>
-      </select>
+      <button id="keysSend" class="primary" data-i18n="keys.send">Send text</button>
+      <button id="keysPaste" data-i18n="keys.clip">Paste clipboard</button>
     </div>
-    <div class="row"><button id="autoCrop">Re-detect screen edges</button></div>
+    <hr>
+    <div class="row">
+      <button id="keysRelease" data-i18n="keys.release">Release keyboard</button>
+      <button id="keysFull" data-i18n="bar.full">Fullscreen</button>
+    </div>
+  </div>
+
+  <div class="sheet" id="shSystem" role="dialog" aria-modal="true" aria-label="System">
+    <div class="sheethead"><button data-back="1" aria-label="Back" title="Back">‹</button><h3 data-i18n="sheet.system">System</h3></div>
+    <h3 data-i18n="more.connection">Connection</h3>
+    <div class="stats" id="connBox">
+      <div class="stat"><span class="lbl">RTT</span><span class="val" id="connRtt" style="flex:1;text-align:left">—</span></div>
+      <div class="stat"><span class="lbl">Stream</span><span class="val" id="connFps" style="flex:1;text-align:left">—</span></div>
+      <div class="stat"><span class="lbl">Last frame</span><span class="val" id="connAge" style="flex:1;text-align:left">—</span></div>
+      <div class="stat"><span class="lbl">Queue</span><span class="val" id="connQueue" style="flex:1;text-align:left">—</span></div>
+      <div class="stat"><span class="lbl">Reconnects</span><span class="val" id="connReconnects" style="flex:1;text-align:left">0</span></div>
+      <div class="stat"><span class="lbl">Viewport</span><span class="val" id="connViewport" style="flex:1;text-align:left">—</span></div>
+      <div class="stat"><span class="lbl">Server</span><span class="val" id="connVersion" style="flex:1;text-align:left">—</span></div>
+      <div class="stat"><span class="lbl">Viewers</span><span class="val" id="connViewers" style="flex:1;text-align:left">—</span></div>
+      <div class="stat"><span class="lbl">Transport</span><span class="val" id="connTransport" style="flex:1;text-align:left">—</span></div>
+      <div class="stat"><span class="lbl">Last drop</span><span class="val" id="connReason" style="flex:1;text-align:left">—</span></div>
+      <div class="stat"><span class="lbl">Browser</span><span class="val" id="connUA" style="flex:1;text-align:left;word-break:break-all;white-space:normal;font-size:10.5px"></span></div>
+    </div>
+    <hr>
+    <h3 data-i18n="menu.host">Desktop host</h3>
+    <div id="statsBox" class="stats"><small style="color:#777">Loading stats…</small></div>
+    <div class="row">
+      <button id="bSec" class="primary" data-i18n="more.security">Security &amp; account</button>
+    </div>
     <hr>
     <h3 data-i18n="more.clipboard">Clipboard history</h3>
     <div class="row">
@@ -651,6 +775,23 @@
     <div class="row"><label id="clipSyncNote">Off — nothing is synced. When on, new desktop copies appear on this phone automatically; the browser may ask for clipboard permission, and a denial falls back to the Desktop → Phone button.</label></div>
     <div id="clipList"></div>
     <div class="row"><button id="clipRefresh" data-i18n="btn.refresh">Refresh</button><button id="clipClear" data-i18n="more.clearHist">Clear history</button></div>
+    <hr>
+    <h3 data-i18n="more.toolbar">Toolbar</h3>
+    <div id="barCust"></div>
+    <div class="row"><button id="barReset" data-i18n="more.resetToolbar">Reset toolbar</button></div>
+    <hr>
+    <h3 data-i18n="more.edges">Screen edges</h3>
+    <div class="row">
+      <label>Reserved edge for system nav bar (px · auto = none unless the OS overlays)</label>
+      <button class="step" id="navMinus" aria-label="Less edge reserve">−</button><span class="val" id="navVal">auto</span><button class="step" id="navPlus" aria-label="More edge reserve">+</button>
+    </div>
+    <div class="row">
+      <label>Nav bar side in landscape</label>
+      <select id="side">
+        <option value="auto">Auto</option><option value="right">Right</option><option value="left">Left</option>
+      </select>
+    </div>
+    <div class="row"><button id="autoCrop">Re-detect screen edges</button></div>
     <hr>
     <h3 data-i18n="more.session">Session</h3>
     <div class="row">
@@ -797,6 +938,6 @@
   </div>
 </div>
 
-<script type="module" src="/app/shell.js"></script>
+<script type="module" src="/app/shell.js?v=2.7.5"></script>
 </body>
 </html>

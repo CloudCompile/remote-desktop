@@ -1,7 +1,8 @@
 # ADR-0007: WebRTC transport via aiortc (opt-in)
 
-Date: 2026-11-14 · Status: accepted (supersedes the no-go in ADR-0006
-for v3.0.0) · Builds on #137.
+Date: 2026-11-14 · Status: superseded by ADR-0008 (2026-11-17) ·
+Builds on #137. Originally accepted, superseding the no-go in ADR-0006
+for v3.0.0.
 
 ## Context
 

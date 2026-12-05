@@ -89,6 +89,16 @@ ensure_audio() {
   fi
   export XDG_RUNTIME_DIR="$RUNDIR"
   if ! pactl info >/dev/null 2>&1; then
+    # A daemon can be alive yet wedged: `pulseaudio -D` then no-ops on the
+    # pidfile and the socket stays dead, so audio never comes back. Recycle
+    # it instead of trusting the pidfile (#32: audio alive, forever).
+    PAPID="$(cat "$RUNDIR/pulse/pid" 2>/dev/null)"
+    if [ -n "$PAPID" ] && kill -0 "$PAPID" 2>/dev/null; then
+      log "event=audio status=stale-daemon pid=$PAPID action=recycle"
+      kill -9 "$PAPID" 2>/dev/null
+      sleep 0.3
+    fi
+    rm -f "$RUNDIR/pulse/pid" "$RUNDIR/pulse/native" 2>/dev/null
     pulseaudio -D --exit-idle-time=-1 --disable-shm >/dev/null 2>&1
     sleep 0.7
   fi

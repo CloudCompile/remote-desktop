@@ -1,14 +1,26 @@
 {
+  "id": "/",
   "name": "Remote Desktop",
   "short_name": "Remote",
   "description": "A real Linux desktop, usable from a phone or tablet.",
   "lang": "en",
   "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
   "orientation": "any",
   "start_url": "/",
   "scope": "/",
   "background_color": "#161616",
   "theme_color": "#161616",
+  "categories": ["utilities", "productivity"],
+  "launch_handler": { "client_mode": "navigate-existing" },
+  "shortcuts": [
+    { "name": "Apps", "short_name": "Apps", "url": "/?shortcut=apps",
+      "icons": [{ "src": "/app/images/icons/novnc-192x192.png", "sizes": "192x192" }] },
+    { "name": "Keyboard", "short_name": "Keys", "url": "/?shortcut=keys",
+      "icons": [{ "src": "/app/images/icons/novnc-192x192.png", "sizes": "192x192" }] },
+    { "name": "Files", "short_name": "Files", "url": "/?shortcut=files",
+      "icons": [{ "src": "/app/images/icons/novnc-192x192.png", "sizes": "192x192" }] }
+  ],
   "share_target": {
     "action": "/share",
     "method": "POST",

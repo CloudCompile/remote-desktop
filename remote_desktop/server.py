@@ -41,7 +41,6 @@ from . import (
     users,
     vncproxy,
     webauthn,
-    webrtc,
     windows,
 )
 
@@ -88,8 +87,7 @@ _GET_CAPS = {
     "/api/audio.raw": CAP_VIEW,
     "/api/audio.opus": CAP_VIEW,
     "/api/stats": CAP_VIEW,
-    "/api/webrtc/status": CAP_VIEW,
-    "/api/webrtc/config": CAP_VIEW,
+    "/api/vnc/clients": CAP_VIEW,
     "/api/files": CAP_VIEW,
     "/api/files/roots": CAP_VIEW,
     "/api/files/search": CAP_VIEW,
@@ -116,8 +114,6 @@ _GET_CAPS = {
 _POST_CAPS = {
     "/share": CAP_VIEW,  # OS share-target form POST; origin-checked (#116)
     "/api/fit": CAP_OPERATE,
-    "/api/webrtc/offer": CAP_VIEW,  # watching is view-level (#137)
-    "/api/webrtc/ice-state": CAP_VIEW,
     "/api/window/action": CAP_OPERATE,
     "/api/geometry": CAP_OPERATE,
     "/api/settings": CAP_OPERATE,
@@ -380,10 +376,9 @@ class Handler(http.BaseHandler):
                     "sessions": {"current": (getattr(self, "sid", "") or "")[:12]},
                 },
             )
-        if path == "/api/webrtc/status":  # #137: inspect active media transport
-            return self._json(200, {"ok": True, **webrtc.status()})
-        if path == "/api/webrtc/config":  # #137: browser ICE servers (TURN creds stay server-side)
-            return self._json(200, {"ok": True, "iceServers": webrtc.ice_servers()})
+        if path == "/api/vnc/clients":  # Phase 3: who else shares this desktop
+            peers = vncproxy.clients()
+            return self._json(200, {"ok": True, "count": len(peers), "clients": peers})
         if path == "/api/csrf":  # #116: per-session CSRF token (+ cookie mirror)
             tok = auth.csrf_token(getattr(self, "sid", "") or "")
             return self._json(200, {"ok": True, "token": tok}, extra={"Set-Cookie": auth.csrf_cookie_header(tok)})
@@ -757,28 +752,6 @@ class Handler(http.BaseHandler):
         try:
             if path == "/share":  # #87: PWA share-target uploads (multipart)
                 return self._share_upload()
-            if path == "/api/webrtc/offer":  # #137: WebRTC signalling
-                ok, reason = webrtc.available()
-                if not ok:
-                    return self._json(501, {"ok": False, "error": "WebRTC not enabled: " + reason})
-                d = self._body()
-                sdp, type_ = str(d.get("sdp", "")), str(d.get("type", "offer"))
-                if not sdp or "v=0" not in sdp:
-                    return self._json(400, {"ok": False, "error": "malformed SDP"})
-                try:
-                    answer = webrtc.handle_offer(sdp, type_, self.user)
-                except Exception as e:
-                    return self._json(503, {"ok": False, "error": str(e)})
-                return self._json(200, {"ok": True, **answer})
-            if path == "/api/webrtc/ice-state":  # #137: browser ICE diagnostics
-                d = self._body()
-                ice = str(d.get("ice", ""))[:24]
-                peer = str(d.get("peer", ""))[:24]
-                if ice not in ("new", "checking", "connected", "completed", "failed", "disconnected", "closed"):
-                    return self._json(400, {"ok": False, "error": "invalid ICE state"})
-                webrtc.update_ice_state(ice, peer)
-                log.log(f"webrtc browser state user={self.user} ice={ice} peer={peer}")
-                return self._json(200, {"ok": True})
             if path == "/api/fit":
                 return self._json(200, {"ok": True, "windows": windows.fit_windows()})
             if path == "/api/window/action":  # #60/#61: close|minimize|maximize|restore|move|resize|layout|focus

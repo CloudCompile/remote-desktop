@@ -13,7 +13,8 @@ between phone and desktop, and upload/download files.
 > **Roadmap:** eight planned releases through v3.0.0, each with a milestone,
 > linked issues and a project board. See [ROADMAP.md](ROADMAP.md).
 > Known limits are documented in
-> [docs/KNOWN-LIMITATIONS.md](docs/KNOWN-LIMITATIONS.md).
+> [docs/KNOWN-LIMITATIONS.md](docs/KNOWN-LIMITATIONS.md), and the phone
+> experience plan in [docs/MOBILE.md](docs/MOBILE.md).
 
 ```
 ┌──────────────┐   HTTPS    ┌───────────────────────────────┐   RFB    ┌──────────────┐
@@ -30,10 +31,19 @@ between phone and desktop, and upload/download files.
   control API, `/websockify` (a small RFC6455 → TCP proxy) and audio on
   `127.0.0.1:8090`. Every connection gets a thread, so a slow phone cannot
   stall the server.
-- **Mobile-first UI.** Bottom toolbar within thumb reach (Apps / Store /
-  Keys / Audio / Files / Full / More), top sheets instead of menus, 44–48px
-  touch targets. The toolbar hides itself while you use the desktop and
-  leaves a small **▲ Controls** handle to bring it back.
+- **Mobile-first UI.** Six-button bottom toolbar within thumb reach (Apps,
+  Windows, Keys, Audio, Files, Menu) over a hub menu with focused panels
+  (Display / Input / Audio / System / Store / Security) instead of one long
+  scroll. Store, Touch and Fullscreen are one tap away in the hub and can be
+  pinned back onto the bar. 44–48px touch targets; the toolbar hides itself
+  while you use the desktop and leaves a small **▲ Controls** handle.
+- **Desktop shell.** A fine pointer with hover gets its own layout instead:
+  a docked toolbar (the canvas ends above it, nothing is covered), menus as
+  centred dialogs, hover/focus states, no trackpad ring, and a Keys palette
+  that sends the combinations a browser keeps for itself (Ctrl+Alt+Del,
+  Alt+Tab, Super, Print Screen). `Ctrl+Shift+V` pastes your clipboard into the
+  remote window. The desktop sizes itself to the browser window (Remote
+  viewport) so text stays native. See [docs/DESKTOP.md](docs/DESKTOP.md).
 - **Trackpad touch layer.** The screen is a trackpad: taps click wherever
   the pointer ring is, one finger moves the pointer with acceleration,
   long-press and two-finger tap right-click, two-finger drag scrolls,
