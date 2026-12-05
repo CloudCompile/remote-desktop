@@ -53,7 +53,7 @@ Logs:
 
 ```sh
 journalctl -u remote-control -f     # server log
-cat /tmp/remote-control.log         # request log
+cat /var/log/remote-desktop/remote-control.log   # request log (systemd unit; RD_LOG_FILE)
 tail -f /tmp/vnc-watchdog.log       # VNC/audio watchdog
 ```
 

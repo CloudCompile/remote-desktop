@@ -188,11 +188,60 @@ _DELETE_CAPS = {
 # All three are still subject to Origin/Sec-Fetch-Site validation.
 CSRF_EXEMPT = ("/api/login", "/api/logout", "/share")
 
+# --------------------------------------------------- per-account login throttle
+# #115: the IP budget lives in auth.py. A successful login used to clear that
+# whole window, so one known-good low-privilege account reset the lockout for a
+# password spray from the same address. The IP window is now never cleared by a
+# success, and this bounded table adds the missing ACCOUNT dimension so a
+# distributed spray against one account is throttled too.
+ACCOUNT_FAILS = {}  # username -> [timestamps]
+ACCOUNT_FAILS_MAX = 5000
+# Twice the per-IP budget: a distributed spray needs many guesses to get
+# anywhere, while someone who simply mistypes is not locked out of their own
+# account by five bad tries (the IP budget already covers that).
+ACCOUNT_MAX_ATTEMPTS = max(10, 2 * auth.LOGIN_MAX_ATTEMPTS)
+_ACCOUNT_LOCK = threading.Lock()
+
+
+def _account_window(username):
+    """Recent (in-window) failures for one account; prunes as it reads."""
+    now = time.time()
+    with _ACCOUNT_LOCK:
+        if len(ACCOUNT_FAILS) > ACCOUNT_FAILS_MAX:  # hard bound, oldest first
+            for k in sorted(ACCOUNT_FAILS, key=lambda k: ACCOUNT_FAILS[k][-1] if ACCOUNT_FAILS[k] else 0)[
+                : ACCOUNT_FAILS_MAX // 2
+            ]:
+                ACCOUNT_FAILS.pop(k, None)
+        ts = [t for t in ACCOUNT_FAILS.get(username, []) if now - t < auth.LOGIN_WINDOW]
+        if ts:
+            ACCOUNT_FAILS[username] = ts
+        else:
+            ACCOUNT_FAILS.pop(username, None)
+        return ts
+
+
+def _account_allowed(username):
+    return len(_account_window(username)) < ACCOUNT_MAX_ATTEMPTS
+
+
+def _account_fail(username):
+    now = time.time()
+    with _ACCOUNT_LOCK:
+        ts = [t for t in ACCOUNT_FAILS.get(username, []) if now - t < auth.LOGIN_WINDOW]
+        ts.append(now)
+        ACCOUNT_FAILS[username] = ts[-ACCOUNT_MAX_ATTEMPTS:]
+
+
+def _account_clear(username):
+    with _ACCOUNT_LOCK:
+        ACCOUNT_FAILS.pop(username, None)
+
 
 class BoundedThreadingHTTPServer(ThreadingHTTPServer):
     """ThreadingHTTPServer with a hard connection cap (#28): over-cap
-    connections get a fast 503 (+ Retry-After) answered on the accept
-    thread — no new handler thread, so a flood cannot exhaust threads."""
+    connections get a fast 503 (+ Retry-After) — the reply is drained and
+    written off the accept thread so a silent or hostile client can never
+    stall accept(), and no handler thread is spawned for it."""
 
     daemon_threads = True
     allow_reuse_address = True
@@ -211,15 +260,61 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
             limits.release("connections")
 
 
+REJECT_INFLIGHT = 0  # concurrent 503 writers (bounded: they are short-lived)
+REJECT_MAX_INFLIGHT = 64
+_REJECT_LOCK = threading.Lock()
+
+
 def _reject_503(request):
+    """Refuse an over-cap connection without blocking the accept loop (#28).
+
+    `process_request` runs on the accept thread. Reading the request and
+    writing a response there stalled accept() for up to the socket timeout
+    and clients saw a reset instead of the 503, so the drain+reply happens
+    on a short-lived daemon thread: bounded reads, a 1 s timeout and no
+    unbounded fan-out (if REJECT_MAX_INFLIGHT writers are busy the socket
+    is simply closed)."""
+    global REJECT_INFLIGHT
+    with _REJECT_LOCK:
+        if REJECT_INFLIGHT >= REJECT_MAX_INFLIGHT:
+            try:
+                request.close()
+            except Exception:
+                pass
+            return
+        REJECT_INFLIGHT += 1
+    try:
+        threading.Thread(target=_reject_worker, args=(request,), daemon=True).start()
+    except Exception:  # thread creation failed: never leak the slot/socket
+        with _REJECT_LOCK:
+            REJECT_INFLIGHT -= 1
+        try:
+            request.close()
+        except Exception:
+            pass
+
+
+def _reject_worker(request):
+    global REJECT_INFLIGHT
     body = json.dumps({"ok": False, "error": "server busy: connection limit reached; retry shortly"}).encode()
     try:
-        request.settimeout(5)
-        request.readline()  # request line
-        while True:  # headers
-            line = request.readline()
-            if not line or line in (b"\r\n", b"\n"):
-                break
+        request.settimeout(0.5)
+        try:
+            # Drain (bounded) first: answering a socket that still holds unread
+            # request bytes makes the kernel send a RST — exactly what clients
+            # saw before. `request` is the raw socket, so this is recv(), not
+            # readline(); a silent client costs at most 0.5 s on a worker.
+            seen = b""
+            deadline = time.time() + 0.5
+            while b"\r\n\r\n" not in seen and time.time() < deadline:
+                chunk = request.recv(65536)
+                if not chunk:
+                    break
+                seen += chunk
+                if len(seen) >= 65536:  # bounded: never buffer a big upload
+                    break
+        except Exception:
+            pass
         head = (
             b"HTTP/1.1 503 Service Unavailable\r\n"
             b"Content-Type: application/json\r\n"
@@ -228,6 +323,16 @@ def _reject_503(request):
             b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n"
         )
         request.sendall(head + body)
+        # Lingering close: keep consuming until the client closes or a short
+        # deadline passes, so the kernel does not RST a socket that still has
+        # unread request bytes and throw away the 503 just written.
+        deadline = time.time() + 0.5
+        while time.time() < deadline:
+            try:
+                if not request.recv(65536):
+                    break
+            except Exception:
+                break
     except Exception:
         pass
     finally:
@@ -235,9 +340,35 @@ def _reject_503(request):
             request.close()
         except Exception:
             pass
+        with _REJECT_LOCK:
+            REJECT_INFLIGHT -= 1
 
 
 class Handler(http.BaseHandler):
+    # ---- authentication + live account status (#111)
+    def _authed(self):
+        """Cookie auth, then a live status check: a disabled (or deleted)
+        account is rejected on EVERY request and its session revoked at once,
+        instead of staying usable until the token TTL runs out. Legacy
+        deployments without a user store keep working unchanged."""
+        if not super()._authed():
+            return False
+        if self.user and users.store_exists() and not users.is_active(self.user):
+            if self.sid:  # revoke the session server-side, not just the cookie
+                auth.session_revoke(self.sid, self.user)
+            audit.event(
+                audit.AUTH,
+                "auth_rejected",
+                handler=self,
+                user=self.user,
+                target=getattr(self, "path", ""),
+                result="disabled",
+            )
+            self.token = self.sid = self.user = ""
+            self.cap = 0
+            return False
+        return True
+
     # ---- role enforcement (#112): every request resolves its required
     # capability from the tables above; unmapped /api paths fail closed.
     def _cap_needed(self, path, table):
@@ -264,21 +395,25 @@ class Handler(http.BaseHandler):
         (#105); `shared=0` requests an isolated per-client capture."""
         if not limits.gate(self, "audio", "audio streams"):
             return
-        cap, mime = audio.acquire_capture(audio.audio_source(), codec, bitrate, shared=shared)
-        if cap is None:
-            return self._json(503, {"error": "audio capture unavailable"})
+        # The slot is taken: EVERY exit path below must release it, including
+        # a failure while acquiring the capture (encoder/X unavailable).
         try:
-            self.send_response(200)
-            self.send_header("Content-Type", mime)
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Accel-Buffering", "no")
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.close_connection = True
-            lsn = cap.attach()
+            cap, mime = audio.acquire_capture(audio.audio_source(), codec, bitrate, shared=shared)
+            if cap is None:
+                return self._json(503, {"error": "audio capture unavailable"})
+            where = self.path.split("?")[0]
             started = time.time()
-            log.log(f"audio open  {self.path.split('?')[0]} {auth._client_ip(self)}")
+            lsn = None
             try:
+                self.send_response(200)
+                self.send_header("Content-Type", mime)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Accel-Buffering", "no")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                lsn = cap.attach()
+                log.log(f"audio open  {where} {auth._client_ip(self)}")
                 while True:
                     chunk = lsn.next()
                     if not chunk:
@@ -288,8 +423,9 @@ class Handler(http.BaseHandler):
             except (BrokenPipeError, ConnectionResetError):
                 pass  # client went away; normal on mobile when the tab is backgrounded
             finally:
-                cap.detach(lsn)
-                log.log(f"audio close {self.path.split('?')[0]} after {time.time() - started:.0f}s")
+                if lsn is not None:  # detach only what we attached
+                    cap.detach(lsn)
+                log.log(f"audio close {where} after {time.time() - started:.0f}s")
         finally:
             limits.release("audio")
 
@@ -378,7 +514,12 @@ class Handler(http.BaseHandler):
             )
         if path == "/api/vnc/clients":  # Phase 3: who else shares this desktop
             peers = vncproxy.clients()
-            return self._json(200, {"ok": True, "count": len(peers), "clients": peers})
+            # data minimisation: any viewer may count the peers, but never sees
+            # another client's address/identity
+            return self._json(
+                200,
+                {"ok": True, "count": len(peers), "clients": [{"index": i} for i in range(len(peers))]},
+            )
         if path == "/api/csrf":  # #116: per-session CSRF token (+ cookie mirror)
             tok = auth.csrf_token(getattr(self, "sid", "") or "")
             return self._json(200, {"ok": True, "token": tok}, extra={"Set-Cookie": auth.csrf_cookie_header(tok)})
@@ -683,9 +824,9 @@ class Handler(http.BaseHandler):
             return self._json(200, {"ok": True, "events": files.audit_list(lim)})
         if path == "/api/files/upload/status":  # #78: acknowledged offset
             sid = parse_qs(url.query).get("session", [""])[0]
-            return self._json(200, {"ok": True, **files.upload_status(sid)})
+            return self._json(200, {"ok": True, **files.upload_status(sid, user=self.user, cap=self.cap)})
         if path == "/api/files/transfers":  # #88: persistent transfer queue
-            return self._json(200, files.transfers_snapshot())
+            return self._json(200, files.transfers_snapshot(user=self.user, cap=self.cap))
         if path == "/api/download":  # legacy: flat first-root download (v2.0.1 shape)
             name = parse_qs(url.query).get("name", [""])[0]
             p = files._safe_file_path(name)
@@ -719,6 +860,14 @@ class Handler(http.BaseHandler):
                 return self._json(403, {"ok": False, "error": "passkeys are disabled (RD_WEBAUTHN)"})
             return self._passkey_login()
         if path == "/api/logout":
+            # Revoke server-side (#114): clearing the cookie alone left a
+            # copied/duplicated token valid for its full TTL.
+            tok = auth._parse_cookie(self, auth.cookie_name())
+            if tok and auth._verify_token(tok):
+                sid, user = auth.sid_of(tok), auth.user_of(tok)
+                if sid:
+                    auth.session_revoke(sid, user or None)
+                audit.event(audit.AUTH, "logout", user=user, handler=self, target=self.path, result="ok")
             return self._json(
                 200,
                 {"ok": True},
@@ -1006,6 +1155,8 @@ class Handler(http.BaseHandler):
                     d.get("sha256", ""),
                     d.get("chunk_size", 0),
                     resume=d.get("session", ""),
+                    user=self.user,
+                    cap=self.cap,
                 )
                 files.audit("upload_init", self, root=root, path=r.get("path"), detail=r)
                 return self._json(200, {"ok": True, **r})
@@ -1018,7 +1169,7 @@ class Handler(http.BaseHandler):
                 return self._upload_chunk(q.get("session", [""])[0], offset)
             if path == "/api/files/upload/complete":  # #78: verify + move into place
                 d = self._body()
-                r = files.upload_complete(d.get("session", ""))
+                r = files.upload_complete(d.get("session", ""), user=self.user, cap=self.cap)
                 files.audit(
                     "upload",
                     self,
@@ -1029,7 +1180,7 @@ class Handler(http.BaseHandler):
                 return self._json(200, {"ok": True, **r})
             if path == "/api/files/upload/cancel":  # #78/#88
                 d = self._body()
-                r = files.upload_cancel(d.get("session", ""))
+                r = files.upload_cancel(d.get("session", ""), user=self.user, cap=self.cap)
                 files.audit("upload_cancel", self, detail={"session": d.get("session", "")})
                 return self._json(200, {"ok": True, **r})
             if path.startswith("/api/files/transfers/"):  # #88: pause/resume/cancel/retry
@@ -1065,14 +1216,21 @@ class Handler(http.BaseHandler):
             # ------------------------------------------------ v2.6.0 security (#109-#123)
             if path == "/api/account/password":  # #118: rotate without downtime
                 return self._account_password()
-            if path == "/api/2fa/setup":  # #109: stage a TOTP secret
+            if path == "/api/2fa/setup":  # #109: stage a TOTP secret (step-up)
+                d = self._body()
+                if not auth.verify_user_password(self.user, str(d.get("password", ""))):
+                    audit.event(audit.SECURITY, "2fa_setup", handler=self, target=self.user, result="failed")
+                    return self._json(401, {"ok": False, "error": "current password required", "needs_password": True})
                 secret = totp.generate_secret()
                 if not users.totp_set_pending(self.user, secret):
                     return self._json(500, {"ok": False, "error": "cannot stage secret"})
                 audit.event(audit.SECURITY, "2fa_setup", handler=self, target=self.user)
                 return self._json(200, {"ok": True, "secret": secret, "uri": totp.otpauth_uri(self.user, secret)})
-            if path == "/api/2fa/enable":  # #109: activate + show recovery codes once
+            if path == "/api/2fa/enable":  # #109: activate + show recovery codes once (step-up)
                 d = self._body()
+                if not auth.verify_user_password(self.user, str(d.get("password", ""))):
+                    audit.event(audit.SECURITY, "2fa_enable", handler=self, target=self.user, result="failed")
+                    return self._json(401, {"ok": False, "error": "current password required", "needs_password": True})
                 rec = users.record(self.user) or {}
                 pending = (rec.get("totp") or {}).get("pending")
                 if not pending or not totp.verify(pending, str(d.get("code", ""))):
@@ -1252,7 +1410,7 @@ class Handler(http.BaseHandler):
         body = self.rfile.read(n)
         if len(body) < n:
             return self._json(400, {"ok": False, "error": "truncated chunk body"})
-        r = files.upload_chunk(sid, offset, body, self.headers.get("X-Chunk-Sha256", ""))
+        r = files.upload_chunk(sid, offset, body, self.headers.get("X-Chunk-Sha256", ""), user=self.user, cap=self.cap)
         return self._json(200, {"ok": True, **r})
 
     # ---- files: ranged streaming download (#83)
@@ -1511,7 +1669,13 @@ class Handler(http.BaseHandler):
         password = str(data.get("password", ""))
         code = str(data.get("code") or data.get("totp") or "").strip()
 
+        if not _account_allowed(username):  # #115: distributed spray on one account
+            log.log(f"login rate-limited (account): {username!r}")
+            audit.event(audit.AUTH, "login", user=username, handler=self, result="rate-limited")
+            return self._json(429, {"ok": False, "error": "too many attempts for this account, wait 10 minutes"})
+
         if not auth.verify_user_password(username, password):
+            _account_fail(username)
             auth.record_login_fail(ip, username)  # #115: persistent + fail2ban event
             audit.event(audit.AUTH, "login", user=username, handler=self, target=ip, result="failed")
             log.log(f"login failed: {ip}")
@@ -1530,6 +1694,7 @@ class Handler(http.BaseHandler):
             if not totp.verify(secret, code):
                 used_recovery = users.recovery_consume(username, code)  # one-time codes (#109)
                 if not used_recovery:
+                    _account_fail(username)
                     auth.record_login_fail(ip, username)
                     audit.event(audit.AUTH, "login_2fa", user=username, handler=self, result="failed")
                     return self._json(401, {"ok": False, "needs_2fa": True, "error": "invalid 2FA code"})
@@ -1551,8 +1716,9 @@ class Handler(http.BaseHandler):
         users.ensure_layout(username)  # per-user state dirs (#120)
         sid, token = auth.session_create(username, self)
         users.touch_last_login(username)
-        auth.LOGIN_ATTEMPTS.pop(ip, None)  # a success clears this IP's counter
-        auth.rate_save()
+        # A success clears only THIS account's failure window. Clearing the
+        # IP window here let one known-good account reset the spray lockout.
+        _account_clear(username)
         csrf = auth.csrf_token(sid)
         audit.event(audit.AUTH, "login", user=username, handler=self, target=ip, result="ok")
         notify.on_login(username, self)  # never blocks (#123)

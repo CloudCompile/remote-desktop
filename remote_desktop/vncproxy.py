@@ -48,6 +48,31 @@ _live = set()  # handlers with an upgraded client socket (shutdown support, #25)
 _PEEK = 65536  # upstream read chunk
 _SELECT_TICK = 0.5  # loop tick
 _BACKOFF_MAX = 4.0
+WS_CONTROL_MAX = 125  # RFC 6455 §5.5: control-frame payload limit
+
+
+def _ws_control_frame(opcode, payload=b""):
+    """Server->client control frame: FIN set, unmasked, 7-bit length.
+
+    The pong used to be assembled inline as `bytes((0x8A, len(payload)))`,
+    which is only correct for a payload of at most 125 bytes. A 126-byte
+    payload emits the extended-length marker with no length bytes behind
+    it, so the client reads the payload as a length and loses frame sync;
+    a payload over 255 raises ValueError inside the reader thread, which
+    silently killed the connection (its half-open detection too).
+    """
+    payload = bytes(payload or b"")
+    if len(payload) > WS_CONTROL_MAX:
+        raise ValueError("websocket control payload exceeds 125 bytes")
+    return bytes((0x80 | opcode, len(payload))) + payload
+
+
+def _ping_reply(payload):
+    """Pong bytes for a client ping, or None when the ping breaks the
+    control-frame size limit (the caller then closes with 1002)."""
+    if len(payload) > WS_CONTROL_MAX:
+        return None
+    return _ws_control_frame(0xA, payload)
 
 
 def stats_snapshot():
@@ -388,13 +413,8 @@ def websocket_proxy(handler):
     c2c = _Pending(config.WS_HIGH_WATER)  # control replies back to the client (pongs)
     c2s_lock = threading.Lock()
     reader = ws._WsReader(handler.rfile)
-    # Input wakeup: the reader signals this when it buffers bytes so the
-    # pump forwards them immediately instead of waiting for the tick (#latency)
-    wake_r, wake_w = socket.socketpair()
-    wake_r.setblocking(False)
-    wake_w.setblocking(False)
 
-    def client_to_target():
+    def client_to_target(wake_w):
         """Reader thread: parse client frames into c2s (bounded). All socket
         writes happen on the pump thread, so frame order is preserved."""
         try:
@@ -408,7 +428,13 @@ def websocket_proxy(handler):
                     _wake(wake_w)
                     break
                 if op == 0x9:  # ping -> pong (echoed to client)
-                    if not c2c.extend(bytes((0x8A, len(payload))) + payload):
+                    reply = _ping_reply(payload)
+                    if reply is None:  # oversized control frame: protocol error
+                        log.log("ws proxy: oversized ping; closing (1002)", peer=handler.client_address[0])
+                        c2c.extend(ws._ws_close_frame(1002, b"control-too-big"))
+                        _wake(wake_w)
+                        break
+                    if not c2c.extend(reply):
                         with _stats_lock:
                             _stats["slow_drops"] += 1
                         break
@@ -432,13 +458,22 @@ def websocket_proxy(handler):
             stop.set()
             _wake(wake_w)  # let the pump observe stop without waiting for the tick
 
-    t = threading.Thread(target=client_to_target, daemon=True)
-    t.start()
-
+    # Input wakeup: the reader signals this when it buffers bytes so the
+    # pump forwards them immediately instead of waiting for the tick
+    # (#latency). The pair and the reader thread are created INSIDE the
+    # guarded region below: an exception between creating them and the
+    # proxy loop used to leak both descriptors on every failed connect.
+    wake_r = wake_w = None
+    t = None
     retries_left = config.VNC_RETRIES
     backoff = config.VNC_BACKOFF
     last_activity = [time.time()]
     try:
+        wake_r, wake_w = socket.socketpair()
+        wake_r.setblocking(False)
+        wake_w.setblocking(False)
+        t = threading.Thread(target=client_to_target, args=(wake_w,), daemon=True)
+        t.start()
         while True:
             status = _pump(handler, target, c2s, c2c, c2s_lock, stop, last_activity, wake_r)
             if status != "upstream" or stop.is_set():
@@ -483,13 +518,20 @@ def websocket_proxy(handler):
         pass
     finally:
         stop.set()
-        _wake(wake_w)
+        if wake_w is not None:
+            _wake(wake_w)
         try:
             target.close()
         except Exception:
             pass
-        t.join(timeout=2)   # reader is done with the wake sockets after this
+        if t is not None:
+            try:
+                t.join(timeout=2)  # reader is done with the wake sockets after this
+            except RuntimeError:
+                pass  # setup failed before the thread was started
         for s in (wake_r, wake_w):
+            if s is None:
+                continue
             try:
                 s.close()
             except OSError:

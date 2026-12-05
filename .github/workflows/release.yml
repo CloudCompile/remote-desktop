@@ -27,6 +27,18 @@ jobs:
             echo "CHANGELOG.md has no '## [${version}] — YYYY-MM-DD' section" >&2
             exit 1
           fi
+          # the tag must be the version the code reports: a release whose
+          # VERSION still says the previous number ships a wrong-version
+          # tree (and a service worker that keeps serving old JS)
+          srv_version=$(sed -n 's/^VERSION = "\(.*\)"/\1/p' remote_desktop/config.py | head -n1)
+          if [ -z "$srv_version" ]; then
+            echo "cannot read VERSION from remote_desktop/config.py" >&2
+            exit 1
+          fi
+          if [ "$version" != "$srv_version" ]; then
+            echo "tag $TAG is $version but remote_desktop/config.py VERSION is $srv_version — bump the code before tagging" >&2
+            exit 1
+          fi
           python3 - "$version" <<'PY'
           import re
           import pathlib

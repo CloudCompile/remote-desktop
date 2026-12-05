@@ -44,6 +44,11 @@ DEFAULT_ROLE = "operator"
 
 _lock = threading.Lock()
 _cache = {"path": None, "mtime": None, "data": None}  # mtime-stamped read cache
+# Set when users.json EXISTS but cannot be read or parsed. That is NOT the
+# same thing as "no store yet": treating it as missing would silently fall
+# back to the legacy single admin, so a truncated or corrupted file would
+# hand out admin access. A store error makes every accessor fail closed.
+_store_error = None
 
 
 class UsersError(Exception):
@@ -75,14 +80,38 @@ def _safe_component(user):
     return re.sub(r"[^a-zA-Z0-9_.-]", "_", str(user))[:USERNAME_MAX]
 
 
+def store_error():
+    """Why the users store is unusable (None when it is fine). Probes the
+    file first, so a freshly damaged store is reported before the next
+    authentication attempt discovers it."""
+    if _store_error is None and os.path.isfile(users_file()):
+        _load()
+    return _store_error
+
+
 def _load(force=False):
-    """Parsed store (mtime-cached). Missing file -> None (legacy single user)."""
+    """Parsed store (mtime-cached). A MISSING file -> None (legacy single
+    user, #111). A file that exists but cannot be read/parsed sets
+    `_store_error` and also returns None, but every accessor checks the
+    error and fails CLOSED rather than degrading to the legacy admin."""
+    global _store_error
     path = users_file()
     try:
         mtime = os.path.getmtime(path)
-    except OSError:
+    except FileNotFoundError:
+        _store_error = None
         return None
-    if not force and _cache["data"] is not None and _cache["path"] == path and _cache["mtime"] == mtime:
+    except OSError as e:  # exists (or is otherwise unreadable): fail closed
+        _store_error = f"{type(e).__name__}: {e}"
+        log.log(f"users store unusable ({_store_error}); failing closed (legacy admin NOT used)")
+        return None
+    if (
+        not force
+        and _store_error is None
+        and _cache["data"] is not None
+        and _cache["path"] == path
+        and _cache["mtime"] == mtime
+    ):
         return _cache["data"]
     try:
         import json
@@ -97,8 +126,11 @@ def _load(force=False):
             if rec and isinstance(name, str) and _USERNAME_RE.match(name):
                 data["users"][name] = rec
     except Exception as e:
-        log.log(f"users store unreadable ({e}); treating as legacy single-user")
+        _store_error = f"{type(e).__name__}: {e}"
+        _cache.update({"path": path, "mtime": mtime, "data": None})
+        log.log(f"users store unreadable ({_store_error}); failing closed (legacy admin NOT used)")
         return None
+    _store_error = None
     _cache.update({"path": path, "mtime": mtime, "data": data})
     return data
 
@@ -150,6 +182,10 @@ def _mutate(fn):
     migrated default admin (#111)."""
     with _lock:
         data = _load(force=True)
+        if data is None and _store_error:
+            # never overwrite a store we could not read: the bytes on disk
+            # are the only copy of every account and hash
+            return f"user store is unreadable ({_store_error}); refusing to overwrite it"
         if data is None:
             data = {"version": USERS_VERSION, "users": {}}
             try:
@@ -181,6 +217,9 @@ def migrate_single_user():
     """Create the default admin from ``.passhash`` when no store exists
     (#111). Idempotent, runs at startup before the socket binds."""
     if _load() is not None:
+        return False
+    if _store_error or os.path.isfile(users_file()):
+        log.log("users: store exists but is unreadable; NOT migrating over it (fail closed)")
         return False
     try:
         pass_hash = open(config.PASS_FILE).read().strip()
@@ -218,6 +257,8 @@ def migrate_single_user():
 def exists(user):
     data = _load()
     if data is None:
+        if _store_error:
+            return False  # unusable store: no account is known to exist
         return user == config.AUTH_USER  # legacy single admin
     return user in data["users"]
 
@@ -225,7 +266,7 @@ def exists(user):
 def record(user):
     data = _load()
     if data is None:
-        if user != config.AUTH_USER:
+        if _store_error or user != config.AUTH_USER:
             return None
         # synthetic legacy admin: hash lives in .passhash (auth.PASS_HASH)
         return {
@@ -270,15 +311,18 @@ def store_exists():
 
 
 def is_default_admin_configured():
-    """The default admin is usable: either the store has a record for it
-    or the legacy .passhash deployment is in place."""
+    """The default admin is usable: the store has a record for it (a store
+    that exists but is unreadable answers False — fail closed)."""
     if store_exists():
         return exists(config.AUTH_USER)
     return False
 
 
 def invalidate():
-    """Drop the read cache (SIGHUP / external file edits)."""
+    """Drop the read cache and any previous store error (SIGHUP / an
+    operator repairing or replacing users.json)."""
+    global _store_error
+    _store_error = None
     _cache.update({"path": None, "mtime": None, "data": None})
 
 
@@ -292,11 +336,12 @@ def display_for(user):
 
 def verify_password(user, password):
     """crypt SHA-512 check against the record (or .passhash for the
-    legacy admin). Never raises; returns False on any doubt."""
+    legacy admin). Never raises; returns False on any doubt — including a
+    disabled account and an unreadable store (record() answers None)."""
     if not password or not isinstance(password, str):
         return False
     rec = record(user)
-    if not rec or rec["status"] != "active":
+    if not rec or rec["status"] != "active":  # is_active is authoritative here
         return False
     if rec["legacy"]:
         from . import auth
@@ -467,6 +512,8 @@ def list_public():
     """Account list for the admin UI — never includes hashes."""
     data = _load()
     if data is None:
+        if _store_error:
+            return []  # unusable store: do not advertise a legacy admin
         rec = record(config.AUTH_USER) or {}
         return [
             {

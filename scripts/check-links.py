@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Check that local markdown links in README.md and docs/ resolve (#13)."""
+
 import os
 import re
 import sys

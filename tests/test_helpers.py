@@ -29,11 +29,10 @@ from remote_desktop import files as rd_files
 @pytest.fixture
 def auth(monkeypatch):
     """A configured password so token tests pass even where .passhash is
-    absent (CI). Recomputes SECRET the same way main() does."""
+    absent (CI). SECRET is an arbitrary test key: signing keys are never
+    derived from credentials, so both sides just need the same bytes."""
     monkeypatch.setattr(rd_auth, "PASS_HASH", "$6$rounds=1000$salt$" + control.hashlib.sha256(b"x").hexdigest())
-    monkeypatch.setattr(
-        rd_auth, "SECRET", control.hashlib.sha256((rd_auth.PASS_HASH + "rd-secret-v2").encode()).digest()
-    )
+    monkeypatch.setattr(rd_auth, "SECRET", b"test-signing-key-" * 2)
 
 
 def test_token_roundtrip(auth):

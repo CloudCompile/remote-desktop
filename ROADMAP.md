@@ -238,7 +238,7 @@ Icebox items are tracked in the [Icebox milestone](https://github.com/CloudCompi
 
 **Target:** 2027-06-13 · **Milestone:** [view](https://github.com/CloudCompile/remote-desktop/milestones/6) · **Epic:** [#6](https://github.com/CloudCompile/remote-desktop/issues/6) · **Release:** [v2.5.0](https://github.com/CloudCompile/remote-desktop/releases/tag/v2.5.0) ✅ shipped
 
-**Theme.** Audio becomes controllable, diagnosable and usable in both directions, with a path toward WebRTC media.
+**Theme.** Audio becomes controllable, diagnosable and usable in both directions, over the single WebSocket transport (WebRTC was evaluated, rejected and removed in 2.7.4).
 
 **Goal.** Users can pick a sink, set volume, talk into the desktop from the phone, and recover audio after network or PulseAudio changes.
 
@@ -265,7 +265,7 @@ Icebox items are tracked in the [Icebox milestone](https://github.com/CloudCompi
 | [#106](https://github.com/CloudCompile/remote-desktop/issues/106) | Build an audio diagnostics page | Audio | P2 | S |
 | [#107](https://github.com/CloudCompile/remote-desktop/issues/107) | Publish an audio troubleshooting matrix | Docs | P2 | S |
 | [#102](https://github.com/CloudCompile/remote-desktop/issues/102) | Record desktop audio to a downloadable file | Audio | P2 | M |
-| [#104](https://github.com/CloudCompile/remote-desktop/issues/104) | Research WebRTC as the media transport | Audio | P2 | L |
+| [#104](https://github.com/CloudCompile/remote-desktop/issues/104) | Research WebRTC as the media transport — **evaluated and rejected; the transport was removed in 2.7.4** | Audio | P2 | L |
 | [#105](https://github.com/CloudCompile/remote-desktop/issues/105) | Share one ffmpeg capture across multiple listeners | Audio | P2 | M |
 | [#103](https://github.com/CloudCompile/remote-desktop/issues/103) | Add an audio level meter | Audio | P3 | S |
 
@@ -316,6 +316,12 @@ Icebox items are tracked in the [Icebox milestone](https://github.com/CloudCompi
 
 **Goal.** The project can be installed repeatably on more hosts and extended without forking control.py, with a stable API contract for the next major cycle.
 
+**Transport decision.** WebRTC was prototyped for framebuffer and audio
+and then removed in 2.7.4 (ADR-0008): the desktop stays noVNC RFB over
+`/websockify`, and audio stays the shared ffmpeg capture fanned out over
+HTTP. Work that assumed a WebRTC media path (#104, #137) is closed, and
+remaining transport work targets the WebSocket proxy instead.
+
 **Exit criteria**
 
 - [ ] Wayland and X11 sessions both work through explicit backends.
@@ -344,7 +350,7 @@ Icebox items are tracked in the [Icebox milestone](https://github.com/CloudCompi
 | [#138](https://github.com/CloudCompile/remote-desktop/issues/138) | Evaluate a native Tauri or Capacitor shell | Mobile | P2 | L |
 | [#151](https://github.com/CloudCompile/remote-desktop/issues/151) | Generate the API reference from the implementation | Docs | P2 | M |
 | [#143](https://github.com/CloudCompile/remote-desktop/issues/143) | Localize server messages and negotiate locale | Server | P2 | M |
-| [#137](https://github.com/CloudCompile/remote-desktop/issues/137) | Prototype WebRTC for framebuffer and audio transport | Server | P2 | XL |
+| [#137](https://github.com/CloudCompile/remote-desktop/issues/137) | Prototype WebRTC for framebuffer and audio transport — **closed unbuilt: WebRTC was removed in 2.7.4; the WebSocket VNC transport stays** | Server | P2 | XL |
 | [#161](https://github.com/CloudCompile/remote-desktop/issues/161) | Publish a documentation site with screenshots and a demo | Docs | P2 | M |
 | [#141](https://github.com/CloudCompile/remote-desktop/issues/141) | Support multiple desktops per host with a session picker | Server | P2 | XL |
 | [#147](https://github.com/CloudCompile/remote-desktop/issues/147) | Automate roadmap and project synchronization | CI | P3 | M |
@@ -457,7 +463,7 @@ The mechanics are documented in [docs/RELEASING.md](docs/RELEASING.md).
 - A hosted multi-tenant service or shared relay operated by the project.
 - Windows or macOS host support in the 2.x/3.0 horizon.
 - Direct-touch-first input replacing the trackpad model. Direct touch is an additional mode, not a replacement.
-- A native mobile app before the PWA and WebRTC experiments have produced a decision.
+- A native mobile app before the PWA has been in use long enough to judge it (the WebRTC transport experiment is closed — see the v3.0.0 note).
 
 ## Changing the roadmap
 

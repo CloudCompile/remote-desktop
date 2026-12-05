@@ -34,6 +34,7 @@ import shutil
 import stat
 import subprocess
 import tarfile
+import threading
 import time
 import unicodedata
 import zipfile
@@ -962,14 +963,25 @@ def share_target_save(root, rfile, content_length, boundary):
     land through the same contained temp+rename path as uploads, so the
     OS share sheet can never write outside the roots."""
     require_writable(root)
-    quota_check(root, content_length or 0)
+    try:
+        content_length = int(content_length or 0)
+    except (TypeError, ValueError):
+        content_length = 0
+    # Enforce the per-request cap BEFORE a single body byte is consumed:
+    # a declared oversize body must never reach the disk (or the stream).
+    if content_length > UPLOAD_LIMIT:
+        raise FilesError(f"refused: request body exceeds the {UPLOAD_LIMIT // (1 << 30)} GB upload limit", 413)
+    if content_length <= 0:
+        raise FilesError("refused: upload requires a Content-Length", 411)
+    quota_check(root, content_length)
     boundary = boundary.encode() if isinstance(boundary, str) else boundary
     marker = b"\r\n--" + boundary
-    rfile = _BoundedReader(rfile, content_length or 0)
+    rfile = _BoundedReader(rfile, content_length)
     line = rfile.readline(1 << 16)
     if not line.startswith(b"--" + boundary):
         raise FilesError("malformed multipart body")
     saved = []
+    total = 0
     destfd = open_root_fd(root.path)
     try:
         part_no = 0
@@ -987,7 +999,8 @@ def share_target_save(root, rfile, content_length, boundary):
             part_no += 1
             m = re.search(rb'filename="([^"]*)"', heads)
             fname = m.group(1).decode("utf-8", "replace") if m else None
-            written, final = _consume_share_part(rfile, marker, destfd, part_no)
+            written, final = _consume_share_part(rfile, marker, destfd, part_no, limit=UPLOAD_LIMIT - total)
+            total += written
             if fname is not None:
                 name = valid_name(fname)
                 check_collision(destfd, name)
@@ -1000,14 +1013,20 @@ def share_target_save(root, rfile, content_length, boundary):
                     pass
             if final:
                 break
+        invalidate_disk_cache(root.rid)  # new files changed the usage (#89)
         return saved
     finally:
         os.close(destfd)
 
 
-def _consume_share_part(rfile, marker, destfd, part_no):
+def _consume_share_part(rfile, marker, destfd, part_no, limit=UPLOAD_LIMIT):
     """Stream one part body into a temp file inside the root until the
-    next boundary. Returns (bytes_written, is_final_boundary)."""
+    next boundary. Returns (bytes_written, is_final_boundary).
+
+    `limit` bounds what this part may append (the request-wide cap minus
+    everything already saved); it is checked BEFORE the bytes are written,
+    so an oversize part stops with nothing extra on disk."""
+    limit = max(0, int(limit))
     tmpname = f".share-{os.getpid()}-{part_no}.part"
     fd = _openat_file(destfd, tmpname, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     written = 0
@@ -1022,17 +1041,17 @@ def _consume_share_part(rfile, marker, destfd, part_no):
             if idx < 0:
                 keep = len(marker) - 1
                 emit, overlap = (buf[:-keep], buf[-keep:]) if len(buf) > keep else (b"", buf)
-                written += len(emit)
-                if written > UPLOAD_LIMIT:
-                    raise FilesError("share part too large (2GB limit)", 413)
+                if written + len(emit) > limit:
+                    raise FilesError(f"share part too large (limit {limit} bytes)", 413)
                 if emit:
+                    written += len(emit)
                     os.write(fd, emit)
                 continue
             emit = buf[:idx]
-            written += len(emit)
-            if written > UPLOAD_LIMIT:
-                raise FilesError("share part too large (2GB limit)", 413)
+            if written + len(emit) > limit:
+                raise FilesError(f"share part too large (limit {limit} bytes)", 413)
             if emit:
+                written += len(emit)
                 os.write(fd, emit)
             os.fsync(fd)
             end = buf[idx + len(marker) :]
@@ -1070,6 +1089,52 @@ def disk_info(root):
 
 
 _disk_cache = {}
+
+# Bytes promised to running chunked upload sessions, per root (#89). The
+# quota is checked against used-bytes + reservations, so a burst of
+# concurrent uploads cannot all pass the same stale free-space reading.
+# Process-local on purpose: a restart simply forgets promises and falls
+# back to walking the tree.
+_reserved = {}
+_reserved_lock = threading.Lock()
+
+
+def _reserved_bytes(rid):
+    with _reserved_lock:
+        return int(_reserved.get(rid) or 0)
+
+
+def _reserve(rid, n):
+    """Promise `n` more bytes to a session; returns the new total."""
+    n = int(n or 0)
+    if n <= 0:
+        return _reserved_bytes(rid)
+    with _reserved_lock:
+        _reserved[rid] = int(_reserved.get(rid) or 0) + n
+        return _reserved[rid]
+
+
+def _release(rid, n):
+    """Drop a promise (session finished, failed or was cancelled)."""
+    n = int(n or 0)
+    if n <= 0:
+        return
+    with _reserved_lock:
+        left = int(_reserved.get(rid) or 0) - n
+        if left > 0:
+            _reserved[rid] = left
+        else:
+            _reserved.pop(rid, None)
+
+
+def invalidate_disk_cache(rid=None):
+    """Forget the cached used-bytes walk (#89) after anything changes a
+    root's contents. The 60s cache is what let repeated uploads slip past a
+    per-root quota: every check saw the pre-upload usage."""
+    if rid is None:
+        _disk_cache.clear()
+    else:
+        _disk_cache.pop(rid, None)
 
 
 def _tree_bytes(dirfd, budget):
@@ -1128,7 +1193,7 @@ def quota_check(root, incoming):
             507,
         )
     if root.quota:
-        used = _root_used(root)
+        used = _root_used(root) + _reserved_bytes(root.rid)
         if used + incoming > root.quota:
             raise FilesError(
                 f"refused: per-root quota of {root.quota // (1 << 20)} MiB on {root.label} would be exceeded "
@@ -1281,23 +1346,93 @@ def _session_load(sid):
     return sdir, meta
 
 
-def upload_init(root, dirpath, name, size=0, sha256="", chunk_size=0, resume=""):
+def _upload_owner(meta):
+    """The account an upload session belongs to ("" for legacy sessions)."""
+    return str(meta.get("owner") or "")
+
+
+def _owner_from_root(root):
+    """The account that owns a personal root (users_dir/<name>/files).
+
+    Legacy/shared roots are not owned by one account and answer "". The
+    owner is derived from the SERVER-resolved root (or its stored path) —
+    never from a client-supplied field — so it cannot be spoofed."""
+    if not root:
+        return ""
+    path = str(getattr(root, "path", root) or "")
+    if not path:
+        return ""
+    base = os.path.realpath(users.users_dir())
+    path = os.path.realpath(path)
+    if not path.startswith(base + os.sep):
+        return ""
+    name = path[len(base) + 1 :].split(os.sep)[0]
+    return name if users.valid_username(name) else ""
+
+
+def _session_owner(meta):
+    return _upload_owner(meta) or _owner_from_root(meta.get("root_path") or "")
+
+
+def _owner_matches(meta, user):
+    """A caller may only touch a session it owns. `user=None` keeps the
+    legacy/single-admin path working (server.py authenticated the caller);
+    sessions created before owners were recorded stay reachable."""
+    if user is None:
+        return True
+    owner = _upload_owner(meta)
+    return not owner or owner == str(user)
+
+
+def _session_root(meta):
+    """Resolve a session's root SCOPED TO ITS OWNER (#120).
+
+    The stored rid alone must never resolve to a root the owner cannot
+    see: a non-admin's upload session lives under their personal root, and
+    resolving `"u0"` with no user used to answer None (the upload could
+    never complete) — while a shared-rid guess could land elsewhere."""
+    rid = meta.get("root")
+    owner = _session_owner(meta)
+    # resolve with the same visibility the session was created with, so an
+    # admin's shared-root upload still resolves and a personal root stays
+    # personal
+    root = resolve_root(rid, user=owner, cap=int(meta.get("cap") or 0)) if owner else resolve_root(rid)
+    stored = meta.get("root_path") or ""
+    if root is not None and stored and os.path.realpath(stored) != os.path.realpath(root.path):
+        raise FilesError("upload root changed since the session started; restart the upload", 409)
+    return root
+
+
+def upload_init(root, dirpath, name, size=0, sha256="", chunk_size=0, resume="", user=None, cap=0):
     """Start (or resume) a chunked upload session (#78).
+
+    The session is bound to `user` (and, failing that, to the owner of the
+    root the server resolved) so a session id cannot be used by another
+    account. The declared size is reserved against the root quota while
+    the session runs.
 
     Resume returns the last ACKNOWLEDGED offset — everything past it was
     durably fsynced, so a reconnect continues near where it stopped."""
     if resume:
         sdir, meta = _session_load(resume)
+        if not _owner_matches(meta, user):
+            raise FilesError("no such upload session", 404)
         if meta.get("state") == "done":
             return {"session": resume, "done": True, "offset": meta["offset"], "size": meta["size"]}
         return {"session": resume, "offset": meta["offset"], "size": meta["size"], "chunk_size": meta["chunk"]}
     require_writable(root)
+    if user is not None and root is not None:
+        # the caller must actually be able to see the root it is writing to
+        allowed = resolve_root(root.rid, user=user, cap=cap)
+        if allowed is None or os.path.realpath(allowed.path) != os.path.realpath(root.path):
+            raise FilesError("no such root", 404)
     name = valid_name(name)
     parts = split_parts(dirpath)
     size = int(size or 0)
     if size < 0 or size > UPLOAD_LIMIT:
         raise FilesError(f"size out of range (limit {UPLOAD_LIMIT} bytes)", 413)
     quota_check(root, size)
+    owner = str(user or "") or _owner_from_root(root)
     chunk_size = int(chunk_size or (4 * 1024**2))
     chunk_size = max(64 * 1024, min(chunk_size, CHUNK_MAX))
     if len(active_sessions()) >= SESSIONS_MAX:
@@ -1309,6 +1444,10 @@ def upload_init(root, dirpath, name, size=0, sha256="", chunk_size=0, resume="")
     meta = {
         "id": sid,
         "root": root.rid,
+        "root_path": os.path.realpath(root.path),
+        "owner": owner,
+        "cap": int(cap or 0),
+        "reserved": size,
         "dir": "/".join(parts),
         "name": name,
         "size": size,
@@ -1320,9 +1459,12 @@ def upload_init(root, dirpath, name, size=0, sha256="", chunk_size=0, resume="")
         "created": int(time.time()),
         "updated": int(time.time()),
     }
-    _session_write_meta(sdir, meta)
     exists = False
-    dfd = open_dir_fd(root.path, parts)
+    try:
+        dfd = open_dir_fd(root.path, parts)
+    except Exception:
+        shutil.rmtree(sdir, ignore_errors=True)
+        raise
     try:
         os.lstat(name, dir_fd=dfd)
         exists = True
@@ -1330,6 +1472,13 @@ def upload_init(root, dirpath, name, size=0, sha256="", chunk_size=0, resume="")
         pass
     finally:
         os.close(dfd)
+    _reserve(root.rid, size)
+    try:
+        _session_write_meta(sdir, meta)
+    except Exception:
+        _release(root.rid, size)
+        shutil.rmtree(sdir, ignore_errors=True)
+        raise
     return {
         "session": sid,
         "offset": 0,
@@ -1341,11 +1490,17 @@ def upload_init(root, dirpath, name, size=0, sha256="", chunk_size=0, resume="")
     }
 
 
-def upload_chunk(sid, offset, body, chunk_sha=""):
+def upload_chunk(sid, offset, body, chunk_sha="", user=None, cap=0):
     """Append one chunk at the acknowledged offset (#78). Checksum
     mismatches raise 400 with the offset UNCHANGED so the client retries
-    the same chunk; paused sessions refuse with 409 (#88)."""
+    the same chunk; paused sessions refuse with 409 (#88).
+
+    Bytes past the declared (and therefore reserved) size are charged to
+    the root quota as they arrive, so an under-declared size cannot grow a
+    file beyond the quota."""
     sdir, meta = _session_load(sid)
+    if not _owner_matches(meta, user):
+        raise FilesError("no such upload session", 404)
     if meta["state"] == "paused":
         raise FilesError("transfer is paused", 409)
     if meta["state"] in ("done", "cancelled"):
@@ -1361,6 +1516,14 @@ def upload_chunk(sid, offset, body, chunk_sha=""):
         raise FilesError("upload exceeds the 2 GB limit", 413)
     if meta["size"] and meta["offset"] + len(body) > meta["size"]:
         raise FilesError("chunk would exceed the declared size", 400)
+    growth = (meta["offset"] + len(body)) - int(meta.get("reserved") or 0)
+    if growth > 0:  # under-declared size: charge the extra bytes now
+        root = _session_root(meta)
+        if root is None:
+            raise FilesError("upload root no longer exists")
+        quota_check(root, growth)
+        _reserve(root.rid, growth)
+        meta["reserved"] = int(meta.get("reserved") or 0) + growth
     if chunk_sha:
         got = hashlib.sha256(body).hexdigest()
         if got != chunk_sha.strip().lower()[:64]:
@@ -1381,9 +1544,16 @@ def upload_chunk(sid, offset, body, chunk_sha=""):
     return {"offset": meta["offset"], "acked": len(body), "state": meta["state"]}
 
 
-def upload_complete(sid):
-    """Verify and move a finished session into the destination (#78)."""
+def upload_complete(sid, user=None, cap=0):
+    """Verify and move a finished session into the destination (#78).
+
+    The destination root is resolved for the session's owner (never the
+    rid alone), the stored root path must still match it, and the rename
+    happens inside a directory fd opened with O_NOFOLLOW — so a session
+    can only ever land inside the root it started in."""
     sdir, meta = _session_load(sid)
+    if not _owner_matches(meta, user):
+        raise FilesError("no such upload session", 404)
     if meta["state"] == "done":
         return {
             "name": meta["name"],
@@ -1403,9 +1573,11 @@ def upload_complete(sid):
                 h.update(b)
         if h.hexdigest() != meta["sha256"]:
             meta["state"] = "failed"
+            _release(meta.get("root"), meta.get("reserved"))
+            meta["reserved"] = 0
             _session_write_meta(sdir, meta)
             raise FilesError("whole-file checksum mismatch", 400)
-    root = resolve_root(meta["root"])
+    root = _session_root(meta)
     if root is None:
         raise FilesError("upload root no longer exists")
     require_writable(root)
@@ -1441,7 +1613,10 @@ def upload_complete(sid):
     finally:
         src.close()
         os.close(destfd)
+    _release(root.rid, meta.get("reserved"))
+    invalidate_disk_cache(root.rid)  # the move changed the root's usage (#89)
     meta["state"] = "done"
+    meta["reserved"] = 0
     meta["updated"] = int(time.time())
     _session_write_meta(sdir, meta)
     return {
@@ -1452,14 +1627,19 @@ def upload_complete(sid):
     }
 
 
-def upload_cancel(sid):
+def upload_cancel(sid, user=None, cap=0):
     sdir, meta = _session_load(sid)
+    if not _owner_matches(meta, user):
+        raise FilesError("no such upload session", 404)
+    _release(meta.get("root"), meta.get("reserved"))
     shutil.rmtree(sdir, ignore_errors=True)
     return {"cancelled": sid}
 
 
-def upload_status(sid):
+def upload_status(sid, user=None, cap=0):
     sdir, meta = _session_load(sid)
+    if not _owner_matches(meta, user):
+        raise FilesError("no such upload session", 404)
     return session_public(meta)
 
 
@@ -1481,26 +1661,40 @@ def session_public(meta):
     }
 
 
-def active_sessions():
-    """Session ids currently on disk (bounded read)."""
+def active_sessions(user=None, cap=0):
+    """Session ids currently on disk (bounded read).
+
+    With an explicit `user`, only that account's sessions (plus legacy
+    ownerless ones) are returned unless the caller is an admin — so one
+    user's upload session ids never leak into another user's UI."""
     try:
-        return os.listdir(sessions_dir())
+        ids = os.listdir(sessions_dir())
     except OSError:
         return []
+    if user is None:
+        return ids
+    admin = int(cap or 0) >= users.ROLE_LEVEL["admin"]
+    out = []
+    for sid in ids:
+        try:
+            _, meta = _session_load(sid)
+        except (FilesError, OSError, KeyError):
+            continue
+        owner = _session_owner(meta)
+        if admin or not owner or owner == str(user):
+            out.append(sid)
+    return out
 
 
-def transfers_snapshot():
+def transfers_snapshot(user=None, cap=0):
     """The persistent transfer queue (#88): every session with state and
     aggregate progress; completed jobs older than the retention window are
     dropped on sight."""
     retention = config.VALUES.get("transfer_retention", TRANSFER_RETENTION)
     gc_transfers(retention)
     jobs = []
-    try:
-        ids = os.listdir(sessions_dir())
-    except OSError:
-        ids = []
-    for sid in sorted(ids)[:200]:
+    ids = sorted(active_sessions(user, cap))[:200]
+    for sid in ids:
         try:
             _, meta = _session_load(sid)
             jobs.append(session_public(meta))

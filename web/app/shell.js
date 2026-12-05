@@ -79,6 +79,17 @@ const root = document.documentElement;
 // forced with ?shell=desktop|touch. Desktop gets a docked toolbar, dialog
 // menus and a rescue keyboard palette instead of the phone overlay chrome.
 const DESKTOP = root.classList.contains('desktop');
+// One capability profile for the whole client. boot.js decides the shell
+// before first paint (`(hover:hover) and (pointer:fine)`, or ?shell=); every
+// other desktop-only decision derives from that single decision here, so the
+// shell chrome and the panels below cannot disagree (they used to: DESKTOP
+// and a hand-rolled DESKTOP_CLIENT drifted apart).
+const CLIENT = {
+  shell: DESKTOP,
+  mobile: /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent),
+  finePointer: !!(window.matchMedia && matchMedia('(pointer: fine)').matches),
+};
+CLIENT.desktop = CLIENT.shell && CLIENT.finePointer && !CLIENT.mobile;
 const screenEl = $('screen'), appEl = $('app');
 const probe = $('probe'), statusEl = $('status');
 let rfb = null, connected = false;
@@ -1077,6 +1088,13 @@ async function sendTextToDesktop(text){
   } catch (e) { status('Sending text failed: ' + (e.message || e), true); return false; }
 }
 
+// True for the client's own editable fields — never for the remote canvas.
+function isEditableTarget(el){
+  if (!el || el.nodeType !== 1) return false;
+  const tag = el.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable === true;
+}
+
 if (DESKTOP) {
   $('bKeys').addEventListener('click', openKeysSheet);
 
@@ -1102,6 +1120,15 @@ if (DESKTOP) {
   window.addEventListener('keydown', e => {
     if (!(e.shiftKey && (e.ctrlKey || e.metaKey) && !e.altKey &&
           (e.key === 'V' || e.key === 'v'))) return;
+    // Never hijack a paste the user is making into one of our own fields
+    // (keys textarea, search boxes, editable names): Ctrl+Shift+V there is
+    // "paste as plain text" and must reach the browser untouched. Only the
+    // remote desktop surface forwards this computer's clipboard to the host.
+    if (e.isComposing || isEditableTarget(e.target)) return;
+    if (!(navigator.clipboard && navigator.clipboard.readText)) {
+      status('Clipboard blocked — use Keys → Paste clipboard', true);
+      return;   // nothing handled: leave the browser's own paste alone
+    }
     e.preventDefault();
     e.stopPropagation();
     navigator.clipboard.readText().then(t => {
@@ -2044,7 +2071,13 @@ async function refreshViewers(){
  * ------------------------------------------------------------------ */
 const AQ = { on: false, q: 6, c: 4, base: 6, changed: 0, bad: 0, good: 0 };
 
-function qualityCeiling(){ return parseInt(store.get('quality', '6'), 10); }
+// The user's manual ceiling, sanitized: the slider is 0-9, but a stored
+// value can be junk (older builds, hand-edited localStorage) and a NaN would
+// propagate straight into rfb.qualityLevel.
+function qualityCeiling(){
+  const v = parseInt(store.get('quality', '6'), 10);
+  return Number.isFinite(v) ? Math.min(9, Math.max(0, v)) : 6;
+}
 
 function linkTier(){
   const c = navigator.connection || {};
@@ -2066,7 +2099,7 @@ function paintQualityUI(){
 
 function applyQuality(){
   if (rfb) {
-    if (AQ.on) { rfb.qualityLevel = AQ.q; rfb.compressionLevel = AQ.c; }
+    if (AQ.on) { rfb.qualityLevel = Math.min(AQ.base, AQ.q); rfb.compressionLevel = AQ.c; }
     else { rfb.qualityLevel = qualityCeiling(); rfb.compressionLevel = 2; }
   }
   paintQualityUI();
@@ -2092,9 +2125,14 @@ setInterval(() => {
   const good = rttMs < 250 && perf.queue <= 1 && perf.kbps < 250;
   AQ.bad = bad ? AQ.bad + 1 : 0;
   AQ.good = good ? AQ.good + 1 : 0;
-  if (AQ.bad >= 2 && (AQ.q > 3 || AQ.c < 7)) {
+  // The hard floor is q3, but it must never lift the stream ABOVE the user's
+  // manual ceiling: with a ceiling of 0-2 the old constant floor pushed
+  // quality up and the controller then sat above the ceiling for good, since
+  // recovery only ever capped back at AQ.base.
+  const floor = Math.min(3, AQ.base);
+  if (AQ.bad >= 2 && (AQ.q > floor || AQ.c < 7)) {
     // degrade fast when the link hurts
-    AQ.q = Math.max(3, AQ.q - 1);
+    AQ.q = Math.max(floor, Math.min(AQ.base, AQ.q - 1));
     AQ.c = Math.min(7, AQ.c + 1);
     AQ.changed = Date.now(); AQ.bad = 0; AQ.good = 0;
     applyQuality();
@@ -2102,14 +2140,15 @@ setInterval(() => {
   } else if (AQ.good >= 3 && (AQ.q < AQ.base || AQ.c > 4)) {
     // recover slowly, never above the user's manual ceiling
     AQ.c = Math.max(4, AQ.c - 1);
-    if (AQ.q < AQ.base) AQ.q += 1;
+    AQ.q = Math.min(AQ.base, AQ.q + 1);
     AQ.changed = Date.now(); AQ.bad = 0; AQ.good = 0;
     applyQuality();
   }
 }, 3000);
 
 $('quality').addEventListener('input', e => {
-  const v = parseInt(e.target.value, 10);
+  const raw = parseInt(e.target.value, 10);
+  const v = Number.isFinite(raw) ? Math.min(9, Math.max(0, raw)) : 6;
   store.set('quality', String(v));
   if (AQ.on) { AQ.on = false; store.set('qauto', '0'); }
   if (rfb) rfb.qualityLevel = v;
@@ -2432,15 +2471,18 @@ async function syncTick(cursorOnly){
       return;
     }
     for (const it of (j.items || [])) {
-      syncCursor = it.id;
+      // Advance the cursor only once the item really reached this device.
+      // (It used to move before writeText, so a denial — or a tab closed
+      // mid-loop — silently skipped those items forever.)
       try {
-        localStorage.setItem('rd_syncCursor', syncCursor);
         await navigator.clipboard.writeText(it.text);
-        toast('📋 ' + (it.text || '').slice(0, 60));
       } catch (_) {
         status('Clipboard permission denied — use Desktop → Phone instead', true);
-        break;  // degrade to the manual flow, keep the cursor for later
+        break;  // cursor stays on the last DELIVERED id; this item retries later
       }
+      syncCursor = it.id;
+      try { localStorage.setItem('rd_syncCursor', syncCursor); } catch (_) {}
+      toast('📋 ' + (it.text || '').slice(0, 60));
     }
   } catch (_) {}
 }
@@ -2492,6 +2534,9 @@ $('logoutBtn').addEventListener('click', async () => {
 
 // paste events: forward straight into the remote session
 document.addEventListener('paste', async e => {
+  // A paste into one of our own fields (keys textarea, search, rename) is a
+  // local paste: leave it to the browser instead of shipping it to the host.
+  if (isEditableTarget(e.target)) return;
   try {
     let text = '';
     if (e.clipboardData && typeof e.clipboardData.getData === 'function')
@@ -3763,8 +3808,7 @@ setInterval(recPoll, 15000);
  *  only — the controls stay hidden on phones and tablets.             *
  * ------------------------------------------------------------------ */
 
-const DESKTOP_CLIENT = matchMedia('(pointer: fine)').matches &&
-                      !/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+const DESKTOP_CLIENT = CLIENT.desktop;   // single source of truth (see CLIENT)
 if (DESKTOP_CLIENT) $('devRow').hidden = false;
 
 function wsURL(path){
@@ -4268,10 +4312,16 @@ $('secPwSave').addEventListener('click', async () => {
 $('bSec').addEventListener('click', () => { openSheet($('shSec')); loadSec(); });
 
 /* --- two-factor flows (#109) --- */
+let totpPw = '';  // current password held for this enrolment (server step-up)
 async function totpSetup(){
+  const pw = prompt(i18nT('sec.curPw', 'Current password') + ':') || '';
+  if (!pw) return;
   try {
-    const j = await (await fetch('/api/2fa/setup', { method: 'POST' })).json();
+    const j = await (await fetch('/api/2fa/setup', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: pw }),
+    })).json();
     if (!j.ok) { status(j.error || 'setup failed', true); return; }
+    totpPw = pw;
     $('secTotpSetup').hidden = false;
     $('secTotpSecret').textContent = j.secret;
     // QR only when the server can render it (#109); the manual secret is always shown
@@ -4286,11 +4336,15 @@ async function totpSetup(){
 $('secTotpEnable').addEventListener('click', async () => {
   const code = $('secTotpCode').value.trim();
   if (!code) return;
+  if (!totpPw) totpPw = prompt(i18nT('sec.curPw', 'Current password') + ':') || '';
+  if (!totpPw) return;
   try {
     const j = await (await fetch('/api/2fa/enable', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code }),
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: totpPw, code }),
     })).json();
     if (!j.ok) { status(j.error || 'invalid code', true); return; }
+    totpPw = '';
     $('secTotpSetup').hidden = true;
     const codes = (j.recovery_codes || []).join('\n');
     $('secRecovery').textContent = i18nT('sec.recoveryShow', 'Save these one-time recovery codes now — they are shown only once:') + '\n' + codes;

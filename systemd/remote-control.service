@@ -17,6 +17,20 @@ Environment=RD_USER=YOUR_USER
 Environment=RD_DISPLAY=:1
 Environment=VNC_HOST=127.0.0.1
 Environment=VNC_PORT=5901
+# ---- paths the server writes -------------------------------------------
+# State (backups, users, clipboards, display state): RD_STATE_DIR default is
+# $XDG_DATA_HOME/remote-desktop. Pinned explicitly so the sandbox below can
+# allow exactly this directory instead of guessing.
+Environment=RD_STATE_DIR=%h/.local/share/remote-desktop
+# The file manager's default root. ProtectHome=read-only would make it
+# read-only, so it is remounted writable in ReadWritePaths below.
+Environment=RD_FILES_DIR=%h/Downloads
+# PrivateTmp=yes means /tmp/remote-control.log (the code default) would be
+# invisible outside the unit's namespace: log into the directory systemd
+# creates and owns for us (LogsDirectory=) instead.
+Environment=RD_LOG_FILE=/var/log/remote-desktop/remote-control.log
+LogsDirectory=remote-desktop
+LogsDirectoryMode=0750
 ExecStart=/usr/bin/python3 /opt/remote-desktop/control.py
 Restart=on-failure
 RestartSec=3
@@ -35,9 +49,13 @@ PrivateTmp=yes
 BindPaths=-/tmp/.X11-unix
 ProtectSystem=full
 ProtectHome=read-only
-# writable: the app directory (state files, vendored web assets) and the
-# XDG state dir (backups, display state). %h expands to the user's home.
-ReadWritePaths=/opt/remote-desktop %h/.local/share/remote-desktop
+# Writable, each for a reason:
+#   /opt/remote-desktop        .passhash, keys/sessions, vendored web assets
+#   %h/.local/share/remote-desktop  RD_STATE_DIR (backups, users, clipboards)
+#   %h/Downloads               RD_FILES_DIR, the default file root
+# %h expands to the user's home; ReadWritePaths re-mounts these writable even
+# though ProtectHome=read-only covers the rest of the home directory.
+ReadWritePaths=/opt/remote-desktop %h/.local/share/remote-desktop %h/Downloads
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 ProtectKernelTunables=yes
 ProtectKernelModules=yes

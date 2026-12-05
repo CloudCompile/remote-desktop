@@ -10,6 +10,54 @@ Format: [Keep a Changelog](https://keepachangelog.com/), semver.
 - v3.0.0 — see [ROADMAP.md](ROADMAP.md) for milestones, release themes
   and linked issues.
 
+## [2.7.4] — 2026-12-05
+
+### Removed
+
+- **WebRTC transport (ADR-0008).** `remote_desktop/webrtc.py` and
+  `tests/test_webrtc_v300.py` are gone; the desktop stays noVNC over the
+  `/websockify` bridge. The server and VNC-proxy timeout paths and the
+  WebSocket backpressure test were reworked for the remaining transport,
+  and ROADMAP.md no longer plans WebRTC work.
+
+### Added
+
+- `docs/DESKTOP.md` and `docs/MOBILE.md`: the desktop shell (docked
+  toolbar, keys palette, Remote viewport) and the phone plan.
+- Mic-in loads `web/app/mic-worklet.js` as a served module — the CSP
+  forbids `blob:` worklets (#117).
+- `GET /api/vnc/clients` reports the connected VNC proxies so a
+  reconnecting viewer cannot resize the desktop under another one
+  (Phase 3, docs/MOBILE.md). Documented in docs/API.md.
+- `web/app/shell.js` is part of the release version check (#128) next to
+  the service worker, `index.html` and `remote_desktop/config.py`, and the
+  release workflow refuses a tag that does not match `config.VERSION`.
+
+### Security
+
+- **`/icon/<id>` path containment.** Only icons the app registry
+  discovered can be served; a crafted id can no longer read arbitrary
+  files.
+- **Session-signing key is no longer derived from the password hash.**
+  A random key persisted in the state directory (0600) replaces
+  `sha256(passhash + salt)`, so a leaked `.passhash` cannot mint cookies.
+  The first start after upgrading invalidates old cookies once.
+- **Logout revokes the session server-side** instead of only clearing the
+  cookie, and a disabled account's existing sessions stop working.
+- **2FA enrollment requires step-up**: `/api/2fa/setup` and `/api/2fa/enable`
+  ask for the current password again, like disable already did.
+- **The login rate limit no longer forgets failed attempts on success**, so
+  one valid low-privilege login cannot reset a password-spraying window.
+- **A corrupt user store fails closed** instead of falling back to the
+  legacy single admin.
+- **Uploads** charge the requesting user's root and quota, enforce the size
+  cap while streaming, and cannot escape the personal root.
+- **State persistence failures are logged** instead of silently returning
+  success, and the systemd unit's sandbox no longer hides the file root or
+  the log file.
+- The VNC keepalive answer is framed correctly, and the audio capture lock
+  no longer deadlocks on a shared capture.
+
 ## [2.7.3] — 2026-11-17
 
 ### Added

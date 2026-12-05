@@ -48,9 +48,16 @@ def state_dir():
     return config.STATE_DIR
 
 
+_last_write_error = None
+
+
 def _atomic_json(path, data):
     """Atomic bounded-JSON write (#17 pattern): temp file in the same
-    directory, fsync, rename. Never raises."""
+    directory, fsync, rename. Never raises — but never fails silently
+    either: a full disk or a permission error is logged loudly and
+    reported to the caller, so "saved" is only ever said about a write
+    that actually landed (#17/#89)."""
+    global _last_write_error
     try:
         d = os.path.dirname(path)
         if d:
@@ -65,9 +72,18 @@ def _atomic_json(path, data):
             os.chmod(path, 0o600)
         except OSError:
             pass
+        _last_write_error = None
         return True
-    except Exception:
+    except Exception as e:
+        _last_write_error = f"{path}: {type(e).__name__}: {e}"
+        log.log(f"state: FAILED to persist {_last_write_error} — this change is NOT saved")
         return False
+
+
+def last_write_error():
+    """The most recent persistence failure (None when the last write
+    landed). Surfaced for /api/ready-style diagnostics and tests."""
+    return _last_write_error
 
 
 def backups_dir():
@@ -174,7 +190,7 @@ def _load_pins_v2(user=None):
 
 
 def _save_pins_v2(data, user=None):
-    _atomic_json(pins_file(user), data)
+    return _atomic_json(pins_file(user), data)
 
 
 def _folder_of(data, app_id):
@@ -199,13 +215,15 @@ def pins_snapshot(user=None):
 
 
 def save_pins(pins, user=None):
-    """Replace the flat pin order (keeps folders that still reference valid pins)."""
+    """Replace the flat pin order (keeps folders that still reference valid
+    pins). Returns True when the file was durably written — False means the
+    caller must not report success."""
     pins = [p for p in pins if isinstance(p, str) and len(p) < 200][:100]
     data = _load_pins_v2(user)
     data["order"] = pins
     for f in data["folders"]:
         f["apps"] = [a for a in f["apps"] if a in set(pins)]
-    _save_pins_v2(data, user)
+    return _save_pins_v2(data, user)
 
 
 def pins_toggle(app_id, user=None):

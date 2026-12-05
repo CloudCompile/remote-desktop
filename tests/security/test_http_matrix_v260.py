@@ -437,11 +437,23 @@ def test_totp_enrollment_and_login(sec_server):
 
     ip = _new_ip()
     _, cookie, csrf_tok, _ = login(sec_server, ip=ip)
-    # stage + enable
+    # enrolment is security-critical: it needs the current password, so a
+    # hijacked session alone cannot enrol an attacker's authenticator
     code, _, body = _post(sec_server, cookie, "/api/2fa/setup", {}, csrf_tok=csrf_tok)
+    assert code == 401 and json.loads(body).get("needs_password") is True
+    code, _, body = _post(sec_server, cookie, "/api/2fa/enable", {"code": "000000"}, csrf_tok=csrf_tok)
+    assert code == 401
+    # stage + enable (with the step-up password)
+    code, _, body = _post(sec_server, cookie, "/api/2fa/setup", {"password": TEST_PASSWORD}, csrf_tok=csrf_tok)
     assert code == 200
     secret = json.loads(body)["secret"]
-    code, _, body = _post(sec_server, cookie, "/api/2fa/enable", {"code": totp.totp_at(secret)}, csrf_tok=csrf_tok)
+    code, _, body = _post(
+        sec_server,
+        cookie,
+        "/api/2fa/enable",
+        {"code": totp.totp_at(secret), "password": TEST_PASSWORD},
+        csrf_tok=csrf_tok,
+    )
     assert code == 200, body
     recovery = json.loads(body)["recovery_codes"]
     assert len(recovery) == 10

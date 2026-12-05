@@ -2,7 +2,9 @@
 persistent login rate limiting and signing-key rotation.
 
 Ownership: token mint/verify (HMAC-SHA256, versioned keys with a grace
-period #118), the session registry with device labels and revoke (#114),
+period #118; the current key is random and file-backed — key material is
+never derived from a password or any other credential), the session
+registry with device labels and revoke (#114),
 CSRF token derivation + Origin/Sec-Fetch-Site checks (#116), the
 persistent sliding-window login rate limiter with a fail2ban-ready event
 (#115), cookie construction with Secure/``__Host-`` support (#119) and
@@ -47,10 +49,15 @@ LOGIN_WINDOW = config.LOGIN_WINDOW  # 10 minutes
 LOGIN_MAX_ATTEMPTS = config.LOGIN_MAX_ATTEMPTS  # 5
 TRUSTED_PROXIES = config.TRUSTED_PROXIES
 
-# legacy signing secret, derived from the password hash (v2.0.1 behaviour;
-# tests patch this global directly). Rotation (#118) replaces it with a
-# random key and keeps the previous one in the key file for a grace window.
-SECRET = hashlib.sha256((PASS_HASH + "rd-secret-v2").encode()).digest()
+# Signing keys are random and file-backed — never derived from credentials.
+# (v2.0.1 derived SECRET = sha256(PASS_HASH + "rd-secret-v2"), so anyone who
+# could read .passhash — e.g. through the /icon arbitrary-read — could forge
+# an admin session cookie. Audit fix.) Tests patch this global directly.
+# Rotation (#118) appends the old key to keys.json for a grace window.
+SECRET_FILE = None  # test override; default: STATE_DIR/secret.key
+SECRET_KEY_BYTES = 32  # HMAC-SHA256 key size
+
+_SECRET_MAGIC = b"rd-signing-key-v1"  # key file header (self-describing, not secret)
 
 # ------------------------------------------------------------------ keys (#118)
 
@@ -63,6 +70,116 @@ _keys_extra = None  # [{"v", "secret", "expires"}] rotated keys; lazy-loaded
 
 def _keys_path():
     return KEYS_FILE or os.path.join(config.STATE_DIR, "keys.json")
+
+
+def _secret_path():
+    return SECRET_FILE or os.path.join(config.STATE_DIR, "secret.key")
+
+
+def _read_secret(path):
+    """The 32 raw key bytes from `path`; raises when missing or malformed."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    if raw.startswith(_SECRET_MAGIC):
+        raw = raw[len(_SECRET_MAGIC) + 1 :]
+    if len(raw) != SECRET_KEY_BYTES:
+        raise ValueError(f"expected {SECRET_KEY_BYTES} key bytes, got {len(raw)}")
+    return raw
+
+
+def _write_secret_file(path, key):
+    """Atomically persist `key` at `path` (0600, tmp + fsync + replace)."""
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(_SECRET_MAGIC + b"\n" + key)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _create_secret():
+    """Create the signing key exactly once across concurrent processes.
+
+    The finished file is hard-linked into place: link() fails if another
+    process won the race (then its key is adopted), so two servers sharing
+    a state dir never sign with different keys. Filesystems without hard
+    links fall back to an exclusive create."""
+    path = _secret_path()
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    key = secrets.token_bytes(SECRET_KEY_BYTES)
+    tmp = f"{path}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(_SECRET_MAGIC + b"\n" + key)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            try:
+                return _read_secret(path)  # another process created it first
+            except Exception:
+                _write_secret_file(path, key)  # truncated/corrupt: replace it
+                return key
+        except OSError:
+            try:
+                fd2 = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                return _read_secret(path)
+            with os.fdopen(fd2, "wb") as f:
+                f.write(_SECRET_MAGIC + b"\n" + key)
+                f.flush()
+                os.fsync(f.fileno())
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        return key
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def _load_secret():
+    """The persistent signing key, generated on first use.
+
+    An unreadable state dir never degrades to a credential-derived key: the
+    server logs loudly and signs with an ephemeral random key for this
+    process (sessions simply do not survive the restart)."""
+    path = _secret_path()
+    try:
+        return _read_secret(path)
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        log.log(f"auth: signing key file {path!r} unreadable ({e}); regenerating")
+    try:
+        return _create_secret()
+    except Exception as e:
+        log.log(f"auth: cannot persist signing key at {path!r} ({e}); using an ephemeral key (sessions end at restart)")
+        return secrets.token_bytes(SECRET_KEY_BYTES)
+
+
+SECRET = _load_secret()
 
 
 def _load_keys():
@@ -103,8 +220,8 @@ def _save_keys():
             )
         os.replace(tmp, path)
         os.chmod(path, 0o600)
-    except OSError:
-        pass
+    except OSError as e:  # loud: a silent failure loses rotated keys on restart
+        log.log(f"auth: cannot persist rotated signing keys to {_keys_path()!r}: {e}")
 
 
 def _key_list():
@@ -119,17 +236,30 @@ def _key_list():
     return [{"v": 1, "secret": SECRET, "expires": 0}] + live
 
 
+def key_version():
+    """The version of the ACTIVE signing key (#118): the file-backed base key
+    is v1 and every rotation bumps it, while keys.json keeps the retired keys
+    (still inside their grace window) with their own versions."""
+    return max((k["v"] for k in _load_keys()), default=0) + 1
+
+
 def rotate_key(reason="manual", grace=KEY_GRACE, revoke_all=True):
     """Replace the signing key; the old key stays valid for `grace`
-    seconds so unrelated sessions survive (#118). Returns the new version."""
+    seconds so unrelated sessions survive (#118). Returns the new (active)
+    version."""
     global SECRET, _keys_extra
     with _keys_lock:
         extra = _load_keys()
-        version = max((k["v"] for k in extra), default=1) + 1
-        extra.append({"v": version, "secret": SECRET, "expires": int(time.time()) + max(0, int(grace))})
+        retired = max((k["v"] for k in extra), default=0) + 1
+        extra.append({"v": retired, "secret": SECRET, "expires": int(time.time()) + max(0, int(grace))})
         _keys_extra = extra
         _save_keys()
-    SECRET = hashlib.sha256(secrets.token_bytes(32)).digest()
+        version = retired + 1  # the key generated below becomes active
+    SECRET = secrets.token_bytes(SECRET_KEY_BYTES)
+    try:  # the new key must be the one a restart loads, else rotation is undone
+        _write_secret_file(_secret_path(), SECRET)
+    except Exception as e:
+        log.log(f"auth: rotated signing key could not be persisted ({e}); it lives for this process only")
     log.log(f"auth: signing key rotated to v{version} ({reason})")
     if revoke_all:
         n = session_revoke_all_global()
@@ -139,19 +269,19 @@ def rotate_key(reason="manual", grace=KEY_GRACE, revoke_all=True):
 
 
 def reload():
-    """Re-read the password file (#118, SIGHUP): when the legacy hash
-    changed and the key was never rotated, old tokens die immediately
-    (the derived secret changes). After any rotation the signing key is
-    independent of the password, so only the hash is refreshed."""
-    global PASS_HASH, SECRET
+    """Re-read the password file (#118, SIGHUP).
+
+    The signing key is independent of the password (audit fix), so changing
+    the hash authenticates the new password without re-signing anything;
+    revoke sessions explicitly (rotate_key/revoke-all) when a credential is
+    believed compromised."""
+    global PASS_HASH
     try:
         new_hash = open(PASS_FILE).read().strip()
     except Exception:
         new_hash = ""
     if new_hash and new_hash != PASS_HASH:
         PASS_HASH = new_hash
-        if not _load_keys():  # pristine legacy deployment
-            SECRET = hashlib.sha256((PASS_HASH + "rd-secret-v2").encode()).digest()
         log.log("auth: password file changed; credential reload applied")
         return True
     users.invalidate()
@@ -203,6 +333,10 @@ def _verify_token(tok):
 
 
 def _legacy_admin_possible():
+    # a corrupt/unreadable user store must fail closed: the legacy .passhash
+    # fallback would otherwise let a damaged store drop multi-user auth
+    if users.store_error():
+        return False
     return bool(PASS_HASH) or users.is_default_admin_configured()
 
 

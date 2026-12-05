@@ -47,25 +47,49 @@ jobs:
             echo "blob: worklet module load found — serve the processor as a file (CSP #117)"
             exit 1
           fi
-          # the service-worker cache version must track the release (#128):
-          # a stale version serves old JS to clients forever
+          # One release version, pinned in four places (#128):
+          #   remote_desktop/config.py VERSION   (the source of truth)
+          #   web/sw.js const VERSION            (service-worker cache name)
+          #   web/index.html app-version meta     (install/update identity)
+          #   web/app/shell.js /sw.js?v=          (cache-busting registration)
+          # A stale service-worker version serves old JS to clients forever,
+          # so every pin must match the server. A pin this script cannot find
+          # is a failure too: an absent match must never look like agreement.
           python3 - <<'PY'
-          import re, pathlib
-          sw = pathlib.Path("web/sw.js").read_text()
-          srv = pathlib.Path("remote_desktop/config.py").read_text()
-          idx = pathlib.Path("web/index.html").read_text()
-          shell = pathlib.Path("web/app/shell.js").read_text()
-          sw_v = re.search(r"const VERSION = '([^']+)'", sw).group(1).lstrip("v")
-          srv_v = re.search(r'VERSION = "([^"]+)"', srv).group(1).lstrip("v")
-          reg = re.search(r"serviceWorker\.register\('/sw\.js\?v=([^']+)'", idx + shell)
-          meta = re.search(r'app-version" content="([^"]+)"', idx)
-          reg_v = (reg.group(1) if reg else "")
-          meta_v = (meta.group(1) if meta else "").lstrip("v")
-          for label, got in (("web/sw.js VERSION", sw_v), ("shell.js register ?v=", reg_v), ("index.html app-version", meta_v)):
-              if got != srv_v:
-                  print(f"{label} = {got!r} != server version {srv_v!r} — bump on every release")
-                  raise SystemExit(1)
-          print(f"client versions match server: {srv_v}")
+          import pathlib
+          import re
+          import sys
+
+          PINS = (
+              ("remote_desktop/config.py VERSION", "remote_desktop/config.py", r'^VERSION = "([^"]+)"'),
+              ("web/sw.js VERSION", "web/sw.js", r"const VERSION = '([^']+)'"),
+              ("web/index.html app-version", "web/index.html", r'app-version" content="([^"]+)"'),
+              ("web/app/shell.js service-worker ?v=", "web/app/shell.js",
+               r"serviceWorker\.register\('/sw\.js\?v=([^']+)'"),
+          )
+
+          def pin(label, path, pattern):
+              try:
+                  text = pathlib.Path(path).read_text()
+              except OSError as exc:
+                  raise SystemExit(f"{label}: cannot read {path}: {exc}")
+              found = re.findall(pattern, text, re.MULTILINE)
+              if len(found) != 1:
+                  raise SystemExit(
+                      f"{label}: expected exactly one version pin in {path}, found {len(found)} — "
+                      "fix the pin or this check would silently pass"
+                  )
+              return found[0].lstrip("v")
+
+          pins = [(label, pin(label, path, pattern)) for label, path, pattern in PINS]
+          version = pins[0][1]
+          bad = [(label, got) for label, got in pins[1:] if got != version]
+          if bad:
+              for label, got in bad:
+                  print(f"::error file={dict((l, p) for l, p, _ in PINS)[label]}::{label} = {got!r}, "
+                        f"expected {version!r} (remote_desktop/config.py VERSION)")
+              raise SystemExit(f"version pins disagree with the server version {version!r}; bump every pin on release")
+          print(f"all {len(pins)} version pins match: {version}")
           PY
 
       - name: Docs links

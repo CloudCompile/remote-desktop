@@ -42,5 +42,25 @@ Every setting, its environment variable, default and meaning — generated from 
 | `RD_TRANSFER_RETENTION` | duration | `86400` | Seconds completed/failed transfer-queue jobs are kept before GC (#88). |
 | `RD_READY_CACHE` | duration | `2` | Seconds readiness probes (/api/ready) results are cached. |
 | `RD_CONFIG` | path | `(empty)` | Optional KEY=VALUE config file; real environment variables override it (precedence: defaults < file < environment). |
+| `RD_USERS_DIR` | path | `(empty)` | Directory for the user store (users.json) and per-user state: files, pins, clipboard history (#111/#120). Empty = <RD_STATE_DIR>/users. |
+| `RD_USERS_SHARED_ROOTS` | bool | `False` | Share the configured file roots with non-admin users as well (#120). Private per-user roots always exist; sharing is an explicit admin decision. |
+| `RD_SESSION_IDLE` | duration | `604800` | Seconds an authenticated session may stay idle before it is invalidated (#114). |
+| `RD_COOKIE_NAME` | str | `rd_session` | Session cookie name, for migrating deployments (#119). |
+| `RD_COOKIE_HOST_PREFIX` | bool | `False` | Use the __Host- cookie prefix: name __Host-<RD_COOKIE_NAME>, Path=/, no Domain, Secure forced (#119). |
+| `RD_COOKIE_SECURE` | str | `auto` | Secure attribute on the session cookie: auto (TLS socket or trusted proxy reports https), always, never (#119). |
+| `RD_ALLOWED_ORIGINS` | csv | `` | Extra Origin values (host[:port]) allowed besides the request Host (#116). |
+| `RD_CSRF` | bool | `True` | Require per-session CSRF tokens on state-changing requests (#116). Leave on. |
+| `RD_CSP` | str | `default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' ws: wss:; font-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'` | Content-Security-Policy sent on every response; empty disables (#117). |
+| `RD_HSTS` | duration | `31536000` | Strict-Transport-Security max-age sent on secure responses (0 disables; only meaningful behind TLS) (#117). |
+| `RD_KEY_GRACE` | duration | `300` | Seconds an old session-signing key stays valid after a rotation (#118). |
+| `RD_LOGIN_MAX` | int | `5` | Failed logins allowed per IP inside RD_LOGIN_WINDOW before a temporary lockout (#16/#115). |
+| `RD_LOGIN_WINDOW` | duration | `600` | Sliding window in seconds for the login rate limit (#115). |
+| `RD_AUDIT_MAX` | bytes | `524288` | Audit log rotation threshold in bytes (AUDIT_KEEP generations are kept) (#113). |
+| `RD_WEBAUTHN` | bool | `False` | Opt-in passkey/WebAuthn support; requires the optional 'webauthn' package (#110). |
+| `RD_RP_ID` | str | `` | WebAuthn Relying Party ID (the registerable domain browsers see). Empty = request Host without port (#110). |
+| `RD_NOTIFY_WEBHOOK` | str | `` | Optional webhook URL receiving login notifications as JSON POSTs (#123). |
+| `RD_NOTIFY` | bool | `True` | Login notifications (new-device alerts in the UI + optional webhook) (#123). |
+| `VNC_PASSWORD` | str | `(redacted)` | Optional VNC password for the upstream connection (classic VNC auth, #122). Empty = none (localhost default). Setting it makes the proxy authenticate or fail closed. |
+| `RD_2FA_REQUIRED` | bool | `False` | When true, accounts without an enrolled second factor cannot log in (#109). Enroll the admin first, then switch on. |
 
 Precedence: schema defaults < `RD_CONFIG` KEY=VALUE file < real environment variables.

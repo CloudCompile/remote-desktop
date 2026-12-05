@@ -37,6 +37,11 @@ BITRATE_MIN, BITRATE_MAX, BITRATE_DEFAULT = 16_000, 320_000, QUALITY_PRESETS["me
 SLOW_QUEUE_BYTES = 4 * 1024 * 1024
 CAPTURE_GRACE = 15.0  # s a listener-less shared capture lingers before respawn
 
+# Shared captures are keyed by quality tier, never by the raw requested
+# bitrate, and their number is hard-capped (see shared_tier/_acquire_shared).
+SHARED_CAPTURE_TIERS = tuple(sorted(set(QUALITY_PRESETS.values()) | {BITRATE_MAX}))
+SHARED_CAPTURES_MAX = 12  # live shared encoders allowed at once (tiers x sources)
+
 VOLUME_MIN, VOLUME_MAX = 0, 150  # percent, pactl accepts >100 for boosts
 
 
@@ -376,7 +381,10 @@ class Capture:
         self.started = time.time()
         self.bytes_out = 0
         self.listeners = []
-        self.lock = threading.Lock()
+        # Re-entrant on purpose: the grace-timer stop path used to call
+        # stop() (which takes this lock to wake listeners) while already
+        # holding it, hanging the calling thread forever.
+        self.lock = threading.RLock()
         self._stop_timer = None
 
     def start(self):
@@ -413,6 +421,21 @@ class Capture:
             t = threading.Timer(CAPTURE_GRACE, _maybe_stop_capture, (self.key,))
             t.daemon = True
             t.start()
+
+    def stop_if_idle(self):
+        """Stop when nobody is attached (grace-timer / pressure path).
+
+        The emptiness check and the stop must not run while holding
+        `self.lock`: stop() re-takes it to wake listeners, which
+        self-deadlocked the callback thread. Claiming `dead` under the
+        lock also makes a late attach() see EOF instead of a dead encoder.
+        """
+        with self.lock:
+            if self.listeners or self.dead:
+                return False
+            self.dead = True
+        self.stop()
+        return True
 
     def _produce(self):
         """Read ffmpeg stdout once and fan chunks out to every listener.
@@ -482,9 +505,18 @@ def _maybe_stop_capture(key):
     with _cap_lock:
         cap = _captures.get(key)
     if cap is not None and not cap.dead:
-        with cap.lock:
-            if not cap.listeners:
-                cap.stop()
+        cap.stop_if_idle()
+
+
+def _reap_idle_captures():
+    """Stop listener-less shared captures now, without waiting for their
+    grace timer (called when the registry is at its cap). Runs outside
+    `_cap_lock` because stop() takes that lock itself."""
+    with _cap_lock:
+        idle = [c for c in _captures.values() if not c.dead and not c.listeners]
+    for c in idle:
+        c.stop_if_idle()
+    return len(idle)
 
 
 def capture_cmd(source, codec, bitrate):
@@ -531,28 +563,74 @@ def capture_cmd(source, codec, bitrate):
     ], mime
 
 
+def shared_tier(bitrate):
+    """Nearest supported bitrate for a SHARED capture.
+
+    Shared encoders are keyed by tier. The client used to request a fresh
+    bitrate on every adaptive-quality step (#96), so each new value
+    started another ffmpeg holding the audio device and the processes
+    never merged — unbounded encoders and device contention under a
+    flapping connection. Requests now snap to the nearest preset, which
+    is also the bitrate the encoder is actually started with.
+    """
+    try:
+        b = int(bitrate or BITRATE_DEFAULT)
+    except (TypeError, ValueError):
+        b = BITRATE_DEFAULT
+    b = max(BITRATE_MIN, min(BITRATE_MAX, b))
+    return min(SHARED_CAPTURE_TIERS, key=lambda t: (abs(t - b), -t))
+
+
+def _shared_captures_live():
+    with _cap_lock:
+        return sum(1 for c in _captures.values() if not c.dead)
+
+
+def _acquire_shared(key, cmd, source):
+    """Get-or-start the shared capture for `key`. Returns None when the
+    registry cap is reached or ffmpeg cannot start."""
+    with _cap_lock:
+        cap = _captures.get(key)
+        if cap is not None and not cap.dead:
+            return cap
+    if _shared_captures_live() >= SHARED_CAPTURES_MAX:
+        _reap_idle_captures()  # a grace timer may not have fired yet
+        if _shared_captures_live() >= SHARED_CAPTURES_MAX:
+            set_last_error(f"audio: too many shared captures (max {SHARED_CAPTURES_MAX})")
+            log.log(f"audio: shared capture cap reached ({SHARED_CAPTURES_MAX}); refusing {source}")
+            return None
+    with _cap_lock:
+        cap = _captures.get(key)  # another request may have started it
+        if cap is not None and not cap.dead:
+            return cap
+        cap = Capture(key, cmd, shared=True)
+        _captures[key] = cap
+    if cap.start() is None:
+        with _cap_lock:
+            if _captures.get(key) is cap:
+                del _captures[key]
+        return None
+    return cap
+
+
 def acquire_capture(source, codec, bitrate, shared=None):
-    """A capture for (source, codec, bitrate); one process is shared by
+    """A capture for (source, codec, tier); one process is shared by
     every listener with the same tier unless isolation is requested (#105).
-    Returns (capture, mime) or (None, None) when ffmpeg cannot start."""
+    Returns (capture, mime) or (None, None) when ffmpeg cannot start or
+    the shared-capture cap is reached."""
     if shared is None:
         shared = config.AUDIO_SHARED
+    if shared and codec == "opus":
+        bitrate = shared_tier(bitrate)  # key AND encoder must agree
     cmd, mime = capture_cmd(source, codec, bitrate)
     key = f"{codec}:{bitrate if codec == 'opus' else 0}:{source}"
-    if shared:
-        with _cap_lock:
-            cap = _captures.get(key)
-            if cap is not None and not cap.dead:
-                return cap, mime
-            cap = Capture(key, cmd, shared=True)
-            _captures[key] = cap
-    else:
+    if not shared:
         cap = Capture(key, cmd, shared=False)
-    if cap.start() is None:
-        if cap.shared:
-            with _cap_lock:
-                if _captures.get(key) is cap:
-                    del _captures[key]
+        if cap.start() is None:
+            return None, None
+        return cap, mime
+    cap = _acquire_shared(key, cmd, source)
+    if cap is None:
         return None, None
     return cap, mime
 

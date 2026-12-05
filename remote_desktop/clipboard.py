@@ -555,8 +555,7 @@ def clip_sync(since_id, user=None, cursor_only=False):
     with _clip_lock:
         items = list(_hist(user))
     if cursor_only:
-        newest = next((it["id"] for it in items
-                       if it.get("kind", "text") == "text" and it["text"]), None)
+        newest = next((it["id"] for it in items if it.get("kind", "text") == "text" and it["text"]), None)
         return {"enabled": True, "items": [], "cursor": newest}
     if since_id:
         idx = next((i for i, it in enumerate(items) if it["id"] == since_id), None)

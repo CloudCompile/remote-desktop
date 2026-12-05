@@ -43,6 +43,24 @@ APP_CATALOG = [
 
 APP_DIRS = ["/usr/share/applications", os.path.expanduser("~/.local/share/applications")]
 
+# Directories an icon file may be served from (GET /icon/<id>). The id comes
+# straight from the request, so every resolved file is realpath-checked to
+# stay inside one of these roots: a custom app whose Icon= says
+# "/etc/passwd" (or "~/.passhash") must not turn the route into an
+# arbitrary-file read.
+ICON_ROOTS = (
+    os.path.expanduser("~/.local/share/icons"),
+    "/usr/share/icons",
+    "/usr/share/pixmaps",
+    os.path.expanduser("~/.local/share/flatpak/exports/share/icons"),
+    "/var/lib/flatpak/exports/share/icons",
+    "/var/lib/snapd/desktop/icons",
+)
+
+# App ids (and theme icon names) are plain tokens — never paths.
+APP_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+ICON_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}")
+
 FALLBACK_APPS = [
     {"id": "xterm", "name": "Terminal (xterm)", "desc": "Xterm", "cmd": "xterm", "terminal": False},
     {"id": "nautilus", "name": "Files", "desc": "Nautilus file manager", "cmd": "nautilus", "terminal": False},
@@ -647,13 +665,44 @@ def self_launch_name(name):
     return r
 
 
+def _icon_real(path):
+    """Real path of `path` when it is a regular file inside an icon root.
+
+    The single containment gate for /icon/<id> (audit fix): symlinks are
+    resolved first, so neither "../" components, encoded traversal nor a
+    link inside an icon dir can escape to secrets or system files.
+    """
+    if not path or not isinstance(path, str):
+        return None
+    try:
+        real = os.path.realpath(path)
+    except OSError:
+        return None
+    if not os.path.isfile(real):
+        return None
+    for root in ICON_ROOTS:
+        try:
+            root_real = os.path.realpath(root)
+        except OSError:
+            continue
+        if real == root_real or real.startswith(root_real + os.sep):
+            return real
+    return None
+
+
 def find_icon(name):
     """Resolve an Icon= value to a real image file (theme-aware, png preferred).
-    Includes the Flatpak/Snap export dirs (#65)."""
-    if not name:
+    Includes the Flatpak/Snap export dirs (#65).
+
+    Returns only files inside ICON_ROOTS: an Icon= value (or an app id from
+    the request) is a name, never a path we trust, so absolute paths and
+    names that would widen a glob are rejected instead of served."""
+    if not name or not isinstance(name, str):
         return None
-    if name.startswith("/"):  # absolute path in the .desktop
-        return name if os.path.isfile(name) else None
+    if name.startswith("/"):  # absolute path in the .desktop / custom entry
+        return _icon_real(name)
+    if not ICON_NAME_RE.fullmatch(name):  # no separators, "..", glob metachars
+        return None
     import glob
 
     exports = [  # flatpak/snap expose icons through their own exports (#65)
@@ -675,32 +724,39 @@ def find_icon(name):
     patterns.append(f"/usr/share/pixmaps/{name}.xpm")
     for p in patterns:
         if os.path.isfile(p):
-            return p
+            return _icon_real(p)
     for p in glob.glob(f"/usr/share/icons/*/*/apps/{name}.png"):  # other themes
-        return p
+        return _icon_real(p)
     for p in glob.glob(f"/usr/share/icons/*/*/apps/{name}.svg"):
-        return p
+        return _icon_real(p)
     return None
 
 
 def icon_path_for_app(app_id):
     """App id (as returned by /api/apps) -> resolved icon file. Handles
-    .desktop ids, custom entries with an Icon=/path (#63) and flatpak ids (#65)."""
-    if not re.fullmatch(r"[A-Za-z0-9._\-]+", app_id or ""):
+    .desktop ids, custom entries with an Icon=/path (#63) and flatpak ids (#65).
+
+    `app_id` arrives from the request (GET /icon/<id>), so it is matched as
+    a plain token against the app registry and every result goes through
+    _icon_real(): a registered custom app may name a theme icon or a file
+    inside ICON_ROOTS, never an arbitrary path."""
+    app_id = app_id if isinstance(app_id, str) else ""
+    if not APP_ID_RE.fullmatch(app_id) or app_id in (".", ".."):
         return None
     for e in list_custom_apps():  # #63: custom entries may name an icon/path
-        if e.get("id") == app_id:
-            icon = e.get("icon") or ""
-            if icon and os.path.isfile(icon):
-                return icon
-            return find_icon(icon) if icon else None
-    for d in APP_DIRS:
+        if e.get("id") != app_id:
+            continue
+        icon = str(e.get("icon") or "").strip()
+        if os.sep in icon or (os.altsep and os.altsep in icon):
+            return _icon_real(icon)  # a path only when it stays in an icon root
+        return find_icon(icon) if icon else None
+    for d in APP_DIRS:  # desktop ids are file names, e.g. "firefox.desktop"
+        if not app_id.endswith(".desktop"):
+            break
         p = os.path.join(d, app_id)
         if os.path.isfile(p):
             data = _parse_desktop(p)
-            if data:
-                return find_icon(data.get("Icon", "").strip())
-            return None
+            return find_icon(data.get("Icon", "").strip()) if data else None
     # flatpak ids resolve through the hicolor exports (#65)
     if "." in app_id:
         return find_icon(app_id)

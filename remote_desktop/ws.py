@@ -132,6 +132,12 @@ def ws_upgrade(handler):
 
 
 def ws_pong(handler, payload):
+    """RFC6455 pong (opcode 0xA). Control frames are limited to 125 bytes of
+    payload and cannot use the extended-length form, so an oversized payload
+    is dropped rather than desynchronising the peer's frame parser."""
+    payload = payload or b""
+    if len(payload) > 125:
+        return
     try:
         handler.wfile.write(bytes((0x8A, len(payload))) + payload)
         handler.wfile.flush()
