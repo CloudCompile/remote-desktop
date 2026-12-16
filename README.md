@@ -252,7 +252,7 @@ GET  /websockify                    VNC websocket (same origin)
   full WAF.
 
 See [`SECURITY.md`](SECURITY.md) for reporting vulnerabilities.
-
+https://discord.com/channels/@me
 ## Limitations
 
 - Linux/X11 only (uses `xdotool`, `xclip`, `.desktop`, PulseAudio).
