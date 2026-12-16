@@ -360,9 +360,16 @@ def _pump(handler, target, c2s, c2c, c2s_lock, stop, last_activity, last_ping, w
         now = time.time()
         if now - last_activity[0] > _PING_IDLE and now - last_ping[0] > _PING_IDLE:
             last_ping[0] = now
-            if not _send_to_client(handler, _ws_control_frame(0x9)):
-                stop.set()
-                return "client"
+            if _send_to_client(handler, _ws_control_frame(0x9)):
+                last_ping[1] = 0
+            else:
+                # One failed ping write is not a dead session: a suspended
+                # phone can stall its socket and then recover. Two in a row,
+                # or a peer that stops answering, ends it.
+                last_ping[1] += 1
+                if last_ping[1] >= 2:
+                    stop.set()
+                    return "client"
         if last_ping[0] and now - last_activity[0] > _PONG_TIMEOUT:
             log.log("ws proxy: client stopped answering pings", peer=handler.client_address[0])
             return "idle"
@@ -486,7 +493,7 @@ def websocket_proxy(handler):
     t = None
     retries_left = config.VNC_RETRIES
     backoff = config.VNC_BACKOFF
-    last_ping = [0.0]
+    last_ping = [0.0, 0]  # [last ping sent, consecutive failed ping writes]
     try:
         wake_r, wake_w = socket.socketpair()
         wake_r.setblocking(False)

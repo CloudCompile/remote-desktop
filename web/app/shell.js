@@ -578,6 +578,20 @@ setInterval(() => {
 /* ------------------------------------------------------------------ *
  *  Phase 1 (docs/MOBILE.md): lifecycle                               *
  * ------------------------------------------------------------------ */
+/* A frozen tab never fires visibilitychange: the OS stops the page and, on
+   resume, thaws it where it left off. Chrome announces that with `resume`,
+   and a page restored from the back/forward cache with `pageshow`. Both mean
+   the same thing here — if the socket died while we were frozen, reconnect
+   now instead of leaving the disconnected overlay up (#keepalive). */
+function resumedFromSleep(){
+  if (document.hidden || userDisconnected || connected) return;
+  lastDropReason = 'resumed';
+  reconnectDelay = 1000;
+  connect();
+}
+document.addEventListener('resume', resumedFromSleep);
+window.addEventListener('pageshow', e => { if (e.persisted) resumedFromSleep(); });
+
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
     // Suppress auto-reconnect immediately: the OS may freeze this tab (and
@@ -712,11 +726,15 @@ function connect(){
     connected = false;
     releaseWakeLock();
     stopPing();
-    const clean = e.detail.clean || userDisconnected;
-    if (!clean) reconnectCount++;          // count only auto-reconnects (#50)
+    // A clean close is still a close: the server restarting, or the OS
+    // suspending the tab and taking the socket with it, looks exactly like
+    // this. Only the user asking to disconnect ends the session for good —
+    // anything else reconnects (#keepalive).
+    const clean = !!e.detail.clean;
+    if (!userDisconnected) reconnectCount++;   // count only auto-reconnects (#50)
     lastDropReason = (e.detail && e.detail.reason) ? String(e.detail.reason)
       : (clean ? 'clean' : 'unknown');
-    if (clean) {
+    if (userDisconnected) {
       status('Disconnected');
       if (!audioOnlyOn()) {              // audio-only keeps the shell clear (#98)
         $('overlay').classList.remove('hide');
@@ -725,7 +743,7 @@ function connect(){
       }
     } else {
       status(offline ? 'No network – waiting for a connection…'
-                     : 'Connection lost – reconnecting…', true);
+                     : 'Reconnecting…', true);
       if (!audioOnlyOn()) scheduleReconnect();
     }
   });
@@ -852,9 +870,16 @@ async function pingHealth(){
     // open means the socket is very likely half-open (phone slept, NAT
     // expired, carrier changed). HTTP is a different TCP connection, so it
     // is the only signal we have without a websocket-level ping.
+    // The health endpoint rides a separate HTTP connection, so its failure
+    // says nothing about the stream: a phone that drops one request mid
+    // handover keeps painting frames. Only tear the session down when the
+    // stream has genuinely stopped as well (#keepalive).
     if (healthFails >= 2 && connected && !offline) {
-      lastDropReason = 'health check failed';
-      try { rfb?.disconnect(); } catch (_) {}
+      const age = perf.lastUpdate ? (performance.now() - perf.lastUpdate) / 1000 : 1e9;
+      if (age > 20) {
+        lastDropReason = 'health check failed';
+        try { rfb?.disconnect(); } catch (_) {}
+      }
     }
   }
   updateConnBox();
