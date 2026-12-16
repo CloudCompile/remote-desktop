@@ -4,6 +4,8 @@
 # using (#live-clipboard).
 #
 #   scripts/test-display.sh start     -> prints the URL and the display
+# The default port (8123) and display (:99) are deliberately odd numbers nothing
+# else on this box uses; RD_TEST_PORT and RD_TEST_DISPLAY override them.
 #   scripts/test-display.sh stop      -> tears everything down
 #
 # Why this exists: a test that forgets RD_DISPLAY resolves to the configured
@@ -13,8 +15,8 @@
 set -eu
 
 DISP="${RD_TEST_DISPLAY:-:99}"
-PORT="${RD_TEST_PORT:-8099}"
-RFB="${RD_TEST_RFB_PORT:-5999}"
+PORT="${RD_TEST_PORT:-8123}"
+RFB="${RD_TEST_RFB_PORT:-5923}"
 BASE="$(cd "$(dirname "$0")/.." && pwd)"
 STATE="${RD_TEST_STATE:-${TMPDIR:-/tmp}/rd-test-$$}"
 PY="${PYTHON:-python3}"
