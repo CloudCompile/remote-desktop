@@ -371,6 +371,9 @@ async function matchDesktop(force, quiet){
   }
   const t = targetSize();
   if (rfb._supportsSetDesktopSize) {
+    // A reconnect for the same screen must not re-request the desktop size:
+    // every setDesktopSize makes the remote re-layout its windows.
+    if (!force && rfb._fbWidth === t.w && rfb._fbHeight === t.h) return;
     rfb._requestRemoteResize();
     status(`Desktop → ${t.w}×${t.h}`);
     setTimeout(() => fetch('/api/fit', { method: 'POST' }).catch(() => {}), 1000);
