@@ -31,6 +31,8 @@ def live_marker_path(display=None):
     """Marker path for a display (":1" -> live-display-_1.json)."""
     name = re.sub(r"[^A-Za-z0-9]+", "_", str(display or DISPLAY)).strip("_") or "unknown"
     return os.path.join(LIVE_SESSIONS_DIR, "live-display-%s.json" % name)
+
+
 WEB_DIR = os.path.join(BASE_DIR, "web")
 HOME = os.path.expanduser("~")
 
