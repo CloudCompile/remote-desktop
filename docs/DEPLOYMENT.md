@@ -188,3 +188,35 @@ cleanly and leaves no children behind.
   are cached for `RD_READY_CACHE` seconds and each has its own timeout.
 - Wire tunnels or supervisors to `/api/ready`; the UI surfaces the same
   status by dependency name.
+
+## Test instances and the live session
+
+A deployed box has one display that a person is looking at (`:1` here). A test
+that forgets to set `RD_DISPLAY` resolves to that display and writes into the
+session in use — a clipboard probe lands in their text, a key probe moves their
+cursor. Two structural guards:
+
+- **Use `scripts/test-display.sh start`** for anything that talks to the app.
+  It brings up its own X display, state dir and port, and prints the URL.
+- **The app refuses selection writes onto a live display.** The control server
+  records the display it owns in `~/.local/share/remote-desktop/live-sessions/`,
+  and `clipboard._clip_set()` refuses to write a display owned by another live
+  process. `RD_ALLOW_LIVE_CLIPBOARD=1` is the explicit override, and it should
+  never appear in a test.
+
+## System packages the app assumes
+
+Beyond what `docs/DEPLOYMENT.md` lists elsewhere, the desktop needs a **file
+manager** for "open this folder" to work. Without one, `xdg-open` falls through
+to `kfmclient` (a KDE binary that is usually absent) and every folder open
+raises an error dialog:
+
+```sh
+apt-get install -y pcmanfm
+xdg-mime default pcmanfm.desktop inode/directory
+```
+
+`apps.file_manager_cmd()` picks the first installed manager from
+`pcmanfm, thunar, nautilus, nemo, caja, dolphin, krusader`, and the Files
+launcher answers with "no file manager installed (apt-get install pcmanfm)"
+instead of starting something that is not there.

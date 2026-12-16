@@ -18,6 +18,19 @@ import re
 VERSION = "2.7.4"
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+# Where a control server records the session it owns (display + pid), one file
+# per display. Deliberately NOT under RD_STATE_DIR: a test instance with its
+# own state dir still has to see that :1 belongs to a live session before it
+# writes a selection there, and one file per display means a scratch server on
+# :9 cannot overwrite the record for :1. See clipboard.live_display_in_use().
+LIVE_SESSIONS_DIR = os.path.expanduser("~/.local/share/remote-desktop/live-sessions")
+
+
+def live_marker_path(display=None):
+    """Marker path for a display (":1" -> live-display-_1.json)."""
+    name = re.sub(r"[^A-Za-z0-9]+", "_", str(display or DISPLAY)).strip("_") or "unknown"
+    return os.path.join(LIVE_SESSIONS_DIR, "live-display-%s.json" % name)
 WEB_DIR = os.path.join(BASE_DIR, "web")
 HOME = os.path.expanduser("~")
 
@@ -130,6 +143,13 @@ SCHEMA = [
     _Setting("rec_max_mb", "RD_REC_MAX_MB", "int", 200, "Maximum desktop-audio recording size in MiB (#102)."),
     _Setting(
         "http_timeout", "RD_HTTP_TIMEOUT", "duration", 120, "Seconds an idle keep-alive HTTP connection is kept open."
+    ),
+    _Setting(
+        "allow_live_clipboard",
+        "RD_ALLOW_LIVE_CLIPBOARD",
+        "bool",
+        False,
+        "Let a process other than the control server write the X selections on the live display (#live-clipboard). Leave off; tests opt in explicitly.",
     ),
     _Setting(
         "ws_idle_timeout",
@@ -594,6 +614,7 @@ REC_MAX_MINUTES = VALUES["rec_max_minutes"]
 REC_MAX_MB = VALUES["rec_max_mb"]
 HTTP_TIMEOUT = VALUES["http_timeout"]
 WS_IDLE_TIMEOUT = VALUES["ws_idle_timeout"]
+ALLOW_LIVE_CLIPBOARD = VALUES["allow_live_clipboard"]
 WS_SEND_TIMEOUT = VALUES["ws_send_timeout"]
 WS_MAX_MESSAGE = VALUES["ws_max_message"]
 WS_HIGH_WATER = VALUES["ws_high_water"]

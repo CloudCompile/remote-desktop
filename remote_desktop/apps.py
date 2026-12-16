@@ -17,6 +17,23 @@ import time
 
 from . import config, procs, state, store, windows
 
+FILE_MANAGERS = ["pcmanfm", "thunar", "nautilus", "nemo", "caja", "dolphin", "krusader"]
+
+
+def file_manager_cmd():
+    """The first installed file manager, or None (#file-manager).
+
+    There was no handler at all on a fresh box, so opening a folder fell
+    through xdg-open to kfmclient — a KDE binary that is not installed — and
+    every attempt raised a desktop error instead of a window. The catalog asks
+    what exists instead of naming a package that may not be there.
+    """
+    for name in FILE_MANAGERS:
+        if shutil.which(name):
+            return [name]
+    return None
+
+
 APP_CATALOG = [
     {
         "name": "chrome",
@@ -31,7 +48,7 @@ APP_CATALOG = [
     {"name": "firefox", "label": "Firefox", "pkg": "firefox", "cmd": ["firefox"], "desc": "Web browser"},
     {"name": "discord", "label": "Discord", "pkg": "discord", "cmd": ["discord"], "desc": "Chat"},
     {"name": "terminal", "label": "Terminal", "pkg": "xterm", "cmd": ["xterm"], "desc": "Xterm"},
-    {"name": "files", "label": "Files", "pkg": "nautilus", "cmd": ["nautilus"], "desc": "File manager"},
+    {"name": "files", "label": "Files", "pkg": "pcmanfm", "cmd": file_manager_cmd() or [], "desc": "File manager"},
     {"name": "editor", "label": "Text Editor", "pkg": "gedit", "cmd": ["gedit"], "desc": "Simple text editor"},
     {"name": "vlc", "label": "VLC", "pkg": "vlc", "cmd": ["vlc"], "desc": "Media player"},
     {"name": "gimp", "label": "GIMP", "pkg": "gimp", "cmd": ["gimp"], "desc": "Image editor"},
@@ -60,7 +77,13 @@ ICON_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}")
 
 FALLBACK_APPS = [
     {"id": "xterm", "name": "Terminal (xterm)", "desc": "Xterm", "cmd": "xterm", "terminal": False},
-    {"id": "nautilus", "name": "Files", "desc": "Nautilus file manager", "cmd": "nautilus", "terminal": False},
+    {
+        "id": "files",
+        "name": "Files",
+        "desc": "File manager",
+        "cmd": (file_manager_cmd() or ["xdg-open"])[0],
+        "terminal": False,
+    },
 ]
 
 

@@ -25,6 +25,34 @@ GEOMETRY_MAX_ENTRIES = 200  # #76: capped wmclass -> geometry map
 PROTECTED_IDS = set()  # extra ids actions must never touch (tests may extend)
 
 
+MODIFIER_KEYSYMS = {
+    "Shift_L": 0xFFE1,
+    "Shift_R": 0xFFE2,
+    "Control_L": 0xFFE3,
+    "Control_R": 0xFFE4,
+    "Alt_L": 0xFFE9,
+    "Alt_R": 0xFFEA,
+    "Super_L": 0xFFEB,
+    "Super_R": 0xFFEC,
+}
+
+
+def release_modifiers(names=None):
+    """Release modifier keys still held in the X session (#stuck-modifier).
+
+    A modifier keyUp that never arrives — a phone that drops its socket
+    between the down and the up, a frozen tab, a client killed mid-combo —
+    leaves X with Shift/Ctrl/Alt/Super latched, and then every later keystroke
+    is a shortcut instead of text. Nothing in the VNC stream can repair that
+    from the server side, so the app clears them directly.
+    """
+    keys = list(names) if names else list(MODIFIER_KEYSYMS)
+    rc, _, err = procs._run(["xdotool", "keyup", *keys], timeout=3)
+    if rc != 0:
+        log.log("input: could not release modifiers", keys=keys, err=(err or "")[:120])
+    return rc == 0
+
+
 def resize_display(w, h):
     """Best-effort xrandr fallback (VNC SetDesktopSize is preferred)."""
     rc, _, err = procs._run(["xrandr", "--size", f"{w}x{h}"])

@@ -31,6 +31,7 @@ Every setting, its environment variable, default and meaning — generated from 
 | `RD_REC_MAX_MINUTES` | int | `120` | Maximum desktop-audio recording duration in minutes (#102). |
 | `RD_REC_MAX_MB` | int | `200` | Maximum desktop-audio recording size in MiB (#102). |
 | `RD_HTTP_TIMEOUT` | duration | `120` | Seconds an idle keep-alive HTTP connection is kept open. |
+| `RD_ALLOW_LIVE_CLIPBOARD` | bool | `False` | Let a process other than the control server write the X selections on the live display (#live-clipboard). Leave off; tests opt in explicitly. |
 | `RD_WS_IDLE_TIMEOUT` | duration | `300` | Seconds a websocket may stay silent before it is closed. The VNC proxy pings a quiet client and only closes one that stops answering. |
 | `RD_WS_SEND_TIMEOUT` | duration | `5` | Seconds to wait for a websocket client to accept bytes before it is dropped as slow. |
 | `RD_WS_MAX_MESSAGE` | bytes | `8388608` | Cap on any single websocket message from the client. |

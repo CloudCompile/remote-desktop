@@ -726,6 +726,8 @@ function connect(){
     connected = false;
     releaseWakeLock();
     stopPing();
+    // a modifier held when the socket died would stay latched on the desktop
+    try { window.__touch?.releaseKeys?.(); } catch (_) {}
     // A clean close is still a close: the server restarting, or the OS
     // suspending the tab and taking the socket with it, looks exactly like
     // this. Only the user asking to disconnect ends the session for good —
