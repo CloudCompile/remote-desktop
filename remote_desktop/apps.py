@@ -22,13 +22,10 @@ APP_CATALOG = [
         "name": "chrome",
         "label": "Chrome",
         "pkg": "google-chrome-stable",
-        "cmd": [
-            "google-chrome",
-            "--no-sandbox",
-            "--disable-gpu",
-            "--disable-dev-shm-usage",
-            "--autoplay-policy=no-user-gesture-required",
-        ],
+        # Launch through the low-memory wrapper: it applies the flag set and a
+        # systemd user scope with MemoryHigh/MemoryMax so the browser can never
+        # take the box down. Keep the flags themselves in that script.
+        "cmd": ["/home/ipai/.local/bin/chrome-lowmem"],
         "desc": "Web browser",
     },
     {"name": "firefox", "label": "Firefox", "pkg": "firefox", "cmd": ["firefox"], "desc": "Web browser"},

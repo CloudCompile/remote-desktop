@@ -1560,13 +1560,7 @@ class Handler(http.BaseHandler):
         "discord": lambda: windows.focus_or_launch("discord|Discord", ["discord"]),
         "chrome": lambda: windows.focus_or_launch(
             "Google-chrome",
-            [
-                "google-chrome",
-                "--no-sandbox",
-                "--disable-gpu",
-                "--disable-dev-shm-usage",
-                "--autoplay-policy=no-user-gesture-required",
-            ],
+            ["/home/ipai/.local/bin/chrome-lowmem"],
         ),
         "firefox": lambda: windows.focus_or_launch("Navigator|firefox", ["firefox"]),
         "nautilus": lambda: windows.focus_or_launch("nautilus|Nautilus", ["nautilus"]),
