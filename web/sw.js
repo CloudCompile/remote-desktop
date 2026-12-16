@@ -5,21 +5,24 @@
  * (/websockify) — those are always network-only so no stale auth or
  * session response can ever be served.
  *
- * Update strategy: shell documents (/, /touch.js, locales, manifest) are
- * network-first with a cache fallback, so a deploy takes effect on the
- * next load instead of trapping users on a stale shell. Vendored static
- * assets (web/app/*, web/core/*, web/vendor/*, web/include/*) are
- * cache-first: they only change on a release, and the cache version below
- * is bumped with it.
+ * Update strategy: shell documents (/, /touch.js, the shell's own scripts,
+ * locales, manifest) are network-first with a cache fallback, so a deploy
+ * takes effect on the next load instead of trapping users on a stale shell.
+ * Vendored static assets (the rest of web/app/*, web/core/*, web/vendor/*,
+ * web/include/*) are cache-first: they only change on a release, and the
+ * cache version below is bumped with it.
  */
 const VERSION = 'v2.7.4';   // must track remote_desktop/config.py VERSION (#128)
 const CACHE = 'rd-shell-' + VERSION;
 
 // fetched up front so a cold offline start has a shell to show
-const PRECACHE = ['/', '/touch.js', '/manifest.webmanifest', '/include/logo.js.png'];
+const PRECACHE = ['/', '/touch.js', '/app/shell.js', '/app/boot.js',
+                  '/manifest.webmanifest', '/include/logo.js.png'];
 
 const CACHE_FIRST = /^\/(app|core|vendor|include)\/|^\/app\/images\/icons\//;
-const NETWORK_FIRST = /^\/touch\.js$|^\/locales\/|^\/manifest\.webmanifest$/;
+// shell.js and friends are the app's own code, not vendored libraries: they
+// change with every deploy, so they must never be pinned by the cache.
+const NETWORK_FIRST = /^\/touch\.js$|^\/app\/(shell|boot|mic-worklet)\.js$|^\/locales\/|^\/manifest\.webmanifest$/;
 
 self.addEventListener('install', (e) => {
   e.waitUntil((async () => {
@@ -69,7 +72,8 @@ self.addEventListener('fetch', (e) => {
     return;
   }
 
-  if (CACHE_FIRST.test(url.pathname)) {
+  // network-first wins over cache-first: app code is never served stale
+  if (!NETWORK_FIRST.test(url.pathname) && CACHE_FIRST.test(url.pathname)) {
     e.respondWith((async () => {
       const c = await caches.open(CACHE);
       const hit = await c.match(req, { ignoreSearch: true });

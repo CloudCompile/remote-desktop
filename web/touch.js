@@ -651,7 +651,10 @@ export function initTouch(app) {
     // Mobile Safari/Chrome refuse to open the IME for a 1px element outside
     // the viewport. Keep a real, fixed, 40px focus target inside the visual
     // viewport; opacity is low, but it remains hit-testable and focused.
-    kb.style.cssText = 'position:fixed;left:8px;bottom:calc(env(safe-area-inset-bottom,0px) + 8px);' +
+    // It sits at the top: a focus target near the bottom edge is what makes a
+    // phone pan the whole page up to reveal it once the keyboard opens, and
+    // the keyboard covers that edge anyway.
+    kb.style.cssText = 'position:fixed;left:8px;top:calc(env(safe-area-inset-top,0px) + 8px);' +
                        'width:40px;height:40px;min-width:40px;min-height:40px;opacity:.02;' +
                        'z-index:10001;font-size:16px;line-height:20px;color:transparent;' +
                        'caret-color:transparent;background:transparent;border:0;padding:0;' +
@@ -662,7 +665,7 @@ export function initTouch(app) {
     // Focus must happen synchronously inside the toolbar's trusted click;
     // delaying or moving the target off-screen makes mobile browsers suppress
     // the software keyboard.
-    kb.style.bottom = 'calc(env(safe-area-inset-bottom,0px) + 8px)';
+    kb.style.top = 'calc(env(safe-area-inset-top,0px) + 8px)';
     kb.style.opacity = '.02';
     kb.style.pointerEvents = 'auto';
     kb.focus({ preventScroll: true });
@@ -704,7 +707,11 @@ export function initTouch(app) {
   let pendingMobileText = '';
   let mobileTextTimer = null;
   let mobileTextChain = Promise.resolve();
-  let justCommittedComposition = '';
+  // What the phone has just delivered and from which channel, so a commit
+  // that arrives twice (compositionend and the input event that carries the
+  // same text, in either order) reaches the desktop once — while two real
+  // keystrokes of the same letter through the same channel both survive.
+  let deliveredMobile = { text: '', at: 0, channel: '' };
   let lastMobileValue = kb.value || '';
   const keysyms = { Backspace: 0xff08, Enter: 0xff0d, Tab: 0xff09, Escape: 0xff1b,
                     ArrowLeft: 0xff51, ArrowUp: 0xff52, ArrowRight: 0xff53, ArrowDown: 0xff54 };
@@ -785,25 +792,67 @@ export function initTouch(app) {
     clearTimeout(mobileTextTimer);
     mobileTextTimer = setTimeout(flushMobileText, 90);
   };
-  kb.addEventListener('focus', () => { lastMobileValue = kb.value || ''; });
+  // The field is only a staging buffer: every commit is adopted as the
+  // baseline and the field is emptied again, so text a browser or an IME
+  // restores into it can never be replayed as if it had been typed.
+  const resetMobileBuffer = () => { kb.value = ''; lastMobileValue = ''; };
+
+  // Strip what was just delivered from a commit that repeats it. Keyboards
+  // report the same commit twice (compositionend plus the input event, in
+  // either order) and some send the word again together with the space.
+  const freshMobileText = (text, channel) => {
+    if (!text) return '';
+    const prev = deliveredMobile;
+    deliveredMobile = { text: '', at: 0, channel: '' };   // one-shot
+    if (!prev.text || prev.channel === channel || Date.now() - prev.at > 600) return text;
+    if (text === prev.text) return '';
+    if (text.startsWith(prev.text)) return text.slice(prev.text.length);
+    return text;
+  };
+  const deliverMobileText = (text, channel) => {
+    if (!text) return;
+    deliveredMobile = { text, at: Date.now(), channel };
+    queueMobileText(text);
+  };
+  // A delete event can only stand for what the buffer actually held; a wild
+  // length change means the field was rewritten behind our back, not that
+  // the user pressed backspace two hundred times.
+  const deliverBackspaces = (count) => {
+    const n = Math.min(64, Math.max(0, count));
+    if (!n) return;
+    flushMobileText();
+    queueBackspaces(n);
+  };
+
+  kb.addEventListener('focus', () => { resetMobileBuffer(); });
+  kb.addEventListener('blur', () => { resetMobileBuffer(); });
+  document.addEventListener('visibilitychange', () => { if (document.hidden) resetMobileBuffer(); });
   kb.addEventListener('compositionstart', () => { composing = true; });
   kb.addEventListener('compositionupdate', () => { composing = true; });
-  kb.addEventListener('compositionend', async (e) => {
+  kb.addEventListener('compositionend', (e) => {
     composing = false;
     const text = e.data || '';
-    lastMobileValue = kb.value || '';
-    if (!rfb || !text) return;
-    justCommittedComposition = text;
-    setTimeout(() => { if (justCommittedComposition === text) justCommittedComposition = ''; }, 800);
-    flushMobileText();
-    queueMobileText(text);
+    const inserted = diffText(lastMobileValue, kb.value || '').inserted;
+    resetMobileBuffer();
+    if (!rfb) return;
+    const commit = freshMobileText(text || inserted, 'ime');
+    if (!commit) return;                   // the input event already sent it
+    deliverMobileText(commit, 'ime');
     flushMobileText();
   });
   kb.addEventListener('keydown', (e) => {
     if (!rfb || composing || e.isComposing) return;
-    // Printable text/backspace are diffed from the textarea's input event.
+    // The input event diffs printable text and deletions from the buffer;
+    // only a backspace on an empty buffer produces no input event at all.
+    if (e.key === 'Backspace') {
+      if (!kb.value) {
+        e.preventDefault();
+        queueBackspaces(1);
+      }
+      return;
+    }
+    if (e.key.length === 1) return;
     // Queue other keys behind pending text so Enter cannot overtake a batch.
-    if (e.key.length === 1 || e.key === 'Backspace') return;
     const ks = keysymFor(e.key);
     if (ks !== null) {
       e.preventDefault();
@@ -818,21 +867,29 @@ export function initTouch(app) {
     if (ks !== null) queueMobileKey(ks, e.code || e.key, false);
   });
   kb.addEventListener('input', (e) => {
-    if (!rfb || composing || e.isComposing) return;
     const value = kb.value || '';
-    const { deleted, inserted } = diffText(lastMobileValue, value);
-    lastMobileValue = value;
-    // Some mobile browsers emit a final input event after compositionend
-    // with the same committed string. Compositionend already sent it above.
-    if (inserted && justCommittedComposition && inserted === justCommittedComposition) {
-      justCommittedComposition = '';
+    if (!rfb || composing || e.isComposing) { lastMobileValue = value; return; }
+    const inputType = e.inputType || '';
+    // Text the IME is still building is committed by compositionend.
+    if (inputType === 'insertCompositionText' || inputType === 'insertFromComposition' ||
+        inputType === 'deleteCompositionText') {
+      lastMobileValue = value;
       return;
     }
-    if (deleted) {
-      flushMobileText();
-      queueBackspaces(deleted);
+    const { deleted, inserted } = diffText(lastMobileValue, value);
+    const data = (typeof e.data === 'string') ? e.data : '';
+    resetMobileBuffer();
+    if (inputType.startsWith('delete') || (!data && !inserted && deleted)) {
+      deliverBackspaces(deleted || 1);
+      return;
     }
-    if (inserted) queueMobileText(inserted);
+    if (inputType === 'insertReplacementText') {
+      deliverBackspaces(deleted);
+    }
+    // A commit names its own text. Trust that instead of the buffer, which
+    // may still hold whatever a browser or IME put back into it.
+    const fresh = freshMobileText(data || inserted, 'input');
+    if (fresh) deliverMobileText(fresh, 'input');
   });
 
   /* ---------------- extra keys panel (user-editable, #48) ---------------- */

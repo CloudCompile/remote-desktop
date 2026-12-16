@@ -371,6 +371,9 @@ async function matchDesktop(force, quiet){
   }
   const t = targetSize();
   if (rfb._supportsSetDesktopSize) {
+    // A reconnect for the same screen must not re-request the desktop size:
+    // every setDesktopSize makes the remote re-layout its windows.
+    if (!force && rfb._fbWidth === t.w && rfb._fbHeight === t.h) return;
     rfb._requestRemoteResize();
     status(`Desktop → ${t.w}×${t.h}`);
     setTimeout(() => fetch('/api/fit', { method: 'POST' }).catch(() => {}), 1000);
@@ -457,7 +460,47 @@ let reconnectDelay = 1000, reconnectTimer = null, userDisconnected = false;
 // tab went to the background and we stopped the stream on purpose, so the
 // disconnect handler must not schedule a reconnect behind the user's back.
 let pausedHidden = false, offline = false, healthFails = 0, hideTimer = null;
-const HIDDEN_PAUSE_MS = 10000;
+
+/* An app switch must not end the session. Leaving the tab used to disconnect
+   after a grace period and reconnect on return, which threw away the stream
+   and made every return a fresh connect. Instead the socket stays open and
+   only the framebuffer stops: no data is spent in the background, and coming
+   back costs one frame instead of a reconnect. A socket the OS killed while
+   the tab was frozen is detected on return and reconnected immediately. */
+let streamPaused = false;
+const _fbUpdateRequest = RFB.messages.fbUpdateRequest;
+RFB.messages.fbUpdateRequest = function (sock, incremental, x, y, w, h) {
+  if (streamPaused && incremental) return;   // the pull loop's own follow-up
+  return _fbUpdateRequest.call(RFB.messages, sock, incremental, x, y, w, h);
+};
+const _enableContinuousUpdates = RFB.messages.enableContinuousUpdates;
+RFB.messages.enableContinuousUpdates = function (sock, enable, x, y, w, h) {
+  if (streamPaused && enable) return;        // keep server push off while hidden
+  return _enableContinuousUpdates.call(RFB.messages, sock, enable, x, y, w, h);
+};
+
+function pauseStream(){
+  if (!rfb || streamPaused) return;
+  streamPaused = true;
+  try {
+    if (rfb._enabledContinuousUpdates) {
+      _enableContinuousUpdates.call(RFB.messages, rfb._sock, false, 0, 0, 0, 0);
+    }
+  } catch (_) {}
+}
+
+function resumeStream(){
+  if (!rfb || rfb._rfbConnectionState !== 'connected') return;
+  streamPaused = false;
+  // One full frame now, then let the server push again: resume paints within
+  // a round trip instead of waiting for something to change.
+  try { _fbUpdateRequest.call(RFB.messages, rfb._sock, false, 0, 0, rfb._fbWidth, rfb._fbHeight); } catch (_) {}
+  try {
+    if (rfb._enabledContinuousUpdates) {
+      _enableContinuousUpdates.call(RFB.messages, rfb._sock, true, 0, 0, rfb._fbWidth, rfb._fbHeight);
+    }
+  } catch (_) {}
+}
 
 function scheduleReconnect(){
   clearTimeout(reconnectTimer);
@@ -535,19 +578,29 @@ setInterval(() => {
 /* ------------------------------------------------------------------ *
  *  Phase 1 (docs/MOBILE.md): lifecycle                               *
  * ------------------------------------------------------------------ */
+/* A frozen tab never fires visibilitychange: the OS stops the page and, on
+   resume, thaws it where it left off. Chrome announces that with `resume`,
+   and a page restored from the back/forward cache with `pageshow`. Both mean
+   the same thing here — if the socket died while we were frozen, reconnect
+   now instead of leaving the disconnected overlay up (#keepalive). */
+function resumedFromSleep(){
+  if (document.hidden || userDisconnected || connected) return;
+  lastDropReason = 'resumed';
+  reconnectDelay = 1000;
+  connect();
+}
+document.addEventListener('resume', resumedFromSleep);
+window.addEventListener('pageshow', e => { if (e.persisted) resumedFromSleep(); });
+
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
     // Suppress auto-reconnect immediately: the OS may freeze this tab (and
-    // kill the socket) before the grace timer ever fires. The stream itself
-    // stops after the grace period, so a quick app switch costs nothing.
+    // kill the socket) before any timer could fire. The stream stops at once
+    // but the session itself is left alone, so a quick app switch costs
+    // nothing to come back from.
     pausedHidden = true;
     clearTimeout(hideTimer);
-    hideTimer = setTimeout(() => {
-      if (!document.hidden || userDisconnected || !connected) return;
-      lastDropReason = 'paused while hidden';
-      try { rfb?.disconnect(); } catch (_) {}
-      updateConnBox();
-    }, HIDDEN_PAUSE_MS);
+    pauseStream();
     return;
   }
   clearTimeout(hideTimer);
@@ -555,13 +608,17 @@ document.addEventListener('visibilitychange', () => {
   if (pausedHidden) {
     pausedHidden = false;
     if (!connected) {
+      // The OS killed the socket while the tab was suspended: reconnect now
+      // rather than waiting out the backoff.
       lastDropReason = 'resumed';
       reconnectDelay = 1000;
       connect();
     } else {
+      resumeStream();
       pingHealth();          // still connected: a normal resume, nothing to do
     }
   } else if (connected) {
+    resumeStream();
     pingHealth();
   }
 });
@@ -614,6 +671,7 @@ function paintDiag(){
 function connect(){
   clearTimeout(reconnectTimer);
   userDisconnected = false;
+  streamPaused = false;   // a fresh session streams again
   if (rfb) { try { rfb.disconnect(); } catch(_) {} rfb = null; }
   screenEl.textContent = '';
   $('overlay').classList.remove('hide');
@@ -668,11 +726,15 @@ function connect(){
     connected = false;
     releaseWakeLock();
     stopPing();
-    const clean = e.detail.clean || userDisconnected;
-    if (!clean) reconnectCount++;          // count only auto-reconnects (#50)
+    // A clean close is still a close: the server restarting, or the OS
+    // suspending the tab and taking the socket with it, looks exactly like
+    // this. Only the user asking to disconnect ends the session for good —
+    // anything else reconnects (#keepalive).
+    const clean = !!e.detail.clean;
+    if (!userDisconnected) reconnectCount++;   // count only auto-reconnects (#50)
     lastDropReason = (e.detail && e.detail.reason) ? String(e.detail.reason)
       : (clean ? 'clean' : 'unknown');
-    if (clean) {
+    if (userDisconnected) {
       status('Disconnected');
       if (!audioOnlyOn()) {              // audio-only keeps the shell clear (#98)
         $('overlay').classList.remove('hide');
@@ -681,7 +743,7 @@ function connect(){
       }
     } else {
       status(offline ? 'No network – waiting for a connection…'
-                     : 'Connection lost – reconnecting…', true);
+                     : 'Reconnecting…', true);
       if (!audioOnlyOn()) scheduleReconnect();
     }
   });
@@ -808,9 +870,16 @@ async function pingHealth(){
     // open means the socket is very likely half-open (phone slept, NAT
     // expired, carrier changed). HTTP is a different TCP connection, so it
     // is the only signal we have without a websocket-level ping.
+    // The health endpoint rides a separate HTTP connection, so its failure
+    // says nothing about the stream: a phone that drops one request mid
+    // handover keeps painting frames. Only tear the session down when the
+    // stream has genuinely stopped as well (#keepalive).
     if (healthFails >= 2 && connected && !offline) {
-      lastDropReason = 'health check failed';
-      try { rfb?.disconnect(); } catch (_) {}
+      const age = perf.lastUpdate ? (performance.now() - perf.lastUpdate) / 1000 : 1e9;
+      if (age > 20) {
+        lastDropReason = 'health check failed';
+        try { rfb?.disconnect(); } catch (_) {}
+      }
     }
   }
   updateConnBox();

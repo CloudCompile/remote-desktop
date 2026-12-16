@@ -76,7 +76,7 @@ def _pump_harness():
     c2c = vncproxy._Pending(65536)
     t = threading.Thread(
         target=vncproxy._pump,
-        args=(handler, upstream_w, c2s, c2c, threading.Lock(), stop, [time.time()], wake_r),
+        args=(handler, upstream_w, c2s, c2c, threading.Lock(), stop, [time.time()], [0.0], wake_r),
         daemon=True,
     )
     return {

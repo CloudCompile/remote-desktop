@@ -75,6 +75,14 @@ def _ping_reply(payload):
     return _ws_control_frame(0xA, payload)
 
 
+# Liveness (#28): a VNC session is legitimately silent — a viewer watching a
+# still desktop sends nothing for hours — so silence alone must not close it.
+# A websocket ping is answered by the browser's network stack even when the
+# tab is in the background; only a client that stops answering is dead.
+_PING_IDLE = max(5.0, min(20.0, config.WS_IDLE_TIMEOUT / 3.0))
+_PONG_TIMEOUT = max(_PING_IDLE + 5.0, min(45.0, float(config.WS_IDLE_TIMEOUT)))
+
+
 def stats_snapshot():
     with _stats_lock:
         return dict(_stats)
@@ -293,7 +301,7 @@ def _drain(wake_r):
         pass
 
 
-def _pump(handler, target, c2s, c2c, c2s_lock, stop, last_activity, wake_r):
+def _pump(handler, target, c2s, c2c, c2s_lock, stop, last_activity, last_ping, wake_r):
     """Move bytes for one upstream connection until it or the client ends.
 
     Returns 'upstream' when the upstream connection died (client may be
@@ -347,9 +355,23 @@ def _pump(handler, target, c2s, c2c, c2s_lock, stop, last_activity, wake_r):
                     return "client"
         except Exception:
             return "upstream"
-        # 4. idle supervision (#28): close silent connections
-        if time.time() - last_activity[0] > config.WS_IDLE_TIMEOUT:
-            log.log("ws proxy: idle timeout", peer=handler.client_address[0])
+        # 4. liveness (#28): ask a quiet client to prove it is still there.
+        #    Only silence that survives a ping means the connection is gone.
+        now = time.time()
+        if now - last_activity[0] > _PING_IDLE and now - last_ping[0] > _PING_IDLE:
+            last_ping[0] = now
+            if _send_to_client(handler, _ws_control_frame(0x9)):
+                last_ping[1] = 0
+            else:
+                # One failed ping write is not a dead session: a suspended
+                # phone can stall its socket and then recover. Two in a row,
+                # or a peer that stops answering, ends it.
+                last_ping[1] += 1
+                if last_ping[1] >= 2:
+                    stop.set()
+                    return "client"
+        if last_ping[0] and now - last_activity[0] > _PONG_TIMEOUT:
+            log.log("ws proxy: client stopped answering pings", peer=handler.client_address[0])
             return "idle"
     return "client"
 
@@ -409,6 +431,9 @@ def websocket_proxy(handler):
     log.log(f"ws proxy open  {handler.client_address[0]} -> {config.VNC_HOST}:{config.VNC_PORT}")
 
     stop = threading.Event()
+    # shared with the reader thread: any client frame (data, ping, pong or
+    # close) proves the browser is still holding the connection open
+    last_activity = [time.time()]
     c2s = _Pending(config.WS_HIGH_WATER)  # client -> upstream (buffered during reconnects)
     c2c = _Pending(config.WS_HIGH_WATER)  # control replies back to the client (pongs)
     c2s_lock = threading.Lock()
@@ -422,6 +447,7 @@ def websocket_proxy(handler):
                 fr = reader.read()
                 if fr is None:
                     break
+                last_activity[0] = time.time()
                 op, payload = fr
                 if op == 0x8:  # close
                     c2c.extend(ws._ws_close_frame())
@@ -467,7 +493,7 @@ def websocket_proxy(handler):
     t = None
     retries_left = config.VNC_RETRIES
     backoff = config.VNC_BACKOFF
-    last_activity = [time.time()]
+    last_ping = [0.0, 0]  # [last ping sent, consecutive failed ping writes]
     try:
         wake_r, wake_w = socket.socketpair()
         wake_r.setblocking(False)
@@ -475,7 +501,7 @@ def websocket_proxy(handler):
         t = threading.Thread(target=client_to_target, args=(wake_w,), daemon=True)
         t.start()
         while True:
-            status = _pump(handler, target, c2s, c2c, c2s_lock, stop, last_activity, wake_r)
+            status = _pump(handler, target, c2s, c2c, c2s_lock, stop, last_activity, last_ping, wake_r)
             if status != "upstream" or stop.is_set():
                 break
             # upstream lost while the client is still open -> reconnect (#39)
