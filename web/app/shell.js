@@ -457,7 +457,47 @@ let reconnectDelay = 1000, reconnectTimer = null, userDisconnected = false;
 // tab went to the background and we stopped the stream on purpose, so the
 // disconnect handler must not schedule a reconnect behind the user's back.
 let pausedHidden = false, offline = false, healthFails = 0, hideTimer = null;
-const HIDDEN_PAUSE_MS = 10000;
+
+/* An app switch must not end the session. Leaving the tab used to disconnect
+   after a grace period and reconnect on return, which threw away the stream
+   and made every return a fresh connect. Instead the socket stays open and
+   only the framebuffer stops: no data is spent in the background, and coming
+   back costs one frame instead of a reconnect. A socket the OS killed while
+   the tab was frozen is detected on return and reconnected immediately. */
+let streamPaused = false;
+const _fbUpdateRequest = RFB.messages.fbUpdateRequest;
+RFB.messages.fbUpdateRequest = function (sock, incremental, x, y, w, h) {
+  if (streamPaused && incremental) return;   // the pull loop's own follow-up
+  return _fbUpdateRequest.call(RFB.messages, sock, incremental, x, y, w, h);
+};
+const _enableContinuousUpdates = RFB.messages.enableContinuousUpdates;
+RFB.messages.enableContinuousUpdates = function (sock, enable, x, y, w, h) {
+  if (streamPaused && enable) return;        // keep server push off while hidden
+  return _enableContinuousUpdates.call(RFB.messages, sock, enable, x, y, w, h);
+};
+
+function pauseStream(){
+  if (!rfb || streamPaused) return;
+  streamPaused = true;
+  try {
+    if (rfb._enabledContinuousUpdates) {
+      _enableContinuousUpdates.call(RFB.messages, rfb._sock, false, 0, 0, 0, 0);
+    }
+  } catch (_) {}
+}
+
+function resumeStream(){
+  if (!rfb || rfb._rfbConnectionState !== 'connected') return;
+  streamPaused = false;
+  // One full frame now, then let the server push again: resume paints within
+  // a round trip instead of waiting for something to change.
+  try { _fbUpdateRequest.call(RFB.messages, rfb._sock, false, 0, 0, rfb._fbWidth, rfb._fbHeight); } catch (_) {}
+  try {
+    if (rfb._enabledContinuousUpdates) {
+      _enableContinuousUpdates.call(RFB.messages, rfb._sock, true, 0, 0, rfb._fbWidth, rfb._fbHeight);
+    }
+  } catch (_) {}
+}
 
 function scheduleReconnect(){
   clearTimeout(reconnectTimer);
@@ -538,16 +578,12 @@ setInterval(() => {
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
     // Suppress auto-reconnect immediately: the OS may freeze this tab (and
-    // kill the socket) before the grace timer ever fires. The stream itself
-    // stops after the grace period, so a quick app switch costs nothing.
+    // kill the socket) before any timer could fire. The stream stops at once
+    // but the session itself is left alone, so a quick app switch costs
+    // nothing to come back from.
     pausedHidden = true;
     clearTimeout(hideTimer);
-    hideTimer = setTimeout(() => {
-      if (!document.hidden || userDisconnected || !connected) return;
-      lastDropReason = 'paused while hidden';
-      try { rfb?.disconnect(); } catch (_) {}
-      updateConnBox();
-    }, HIDDEN_PAUSE_MS);
+    pauseStream();
     return;
   }
   clearTimeout(hideTimer);
@@ -555,13 +591,17 @@ document.addEventListener('visibilitychange', () => {
   if (pausedHidden) {
     pausedHidden = false;
     if (!connected) {
+      // The OS killed the socket while the tab was suspended: reconnect now
+      // rather than waiting out the backoff.
       lastDropReason = 'resumed';
       reconnectDelay = 1000;
       connect();
     } else {
+      resumeStream();
       pingHealth();          // still connected: a normal resume, nothing to do
     }
   } else if (connected) {
+    resumeStream();
     pingHealth();
   }
 });
@@ -614,6 +654,7 @@ function paintDiag(){
 function connect(){
   clearTimeout(reconnectTimer);
   userDisconnected = false;
+  streamPaused = false;   // a fresh session streams again
   if (rfb) { try { rfb.disconnect(); } catch(_) {} rfb = null; }
   screenEl.textContent = '';
   $('overlay').classList.remove('hide');

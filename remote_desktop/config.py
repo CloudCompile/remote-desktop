@@ -136,7 +136,7 @@ SCHEMA = [
         "RD_WS_IDLE_TIMEOUT",
         "duration",
         300,
-        "Seconds a websocket may stay silent before it is closed.",
+        "Seconds a websocket may stay silent before it is closed. The VNC proxy pings a quiet client and only closes one that stops answering.",
     ),
     _Setting(
         "ws_send_timeout",

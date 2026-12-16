@@ -45,30 +45,36 @@ is RTT, server encode, or client decode.
 
 The stream currently runs while the phone is in a pocket.
 
-- **Pause when hidden.** On `visibilitychange` → hidden, suppress the
-  reconnect loop immediately (the OS can freeze the tab before any timer
-  fires) and stop the framebuffer after a short grace (~10 s) so a quick
-  app switch costs nothing. Simplest reliable form: `rfb.disconnect()` and reconnect on
-  `visible`; the sheet already survives reconnects. A lighter variant
-  (stop requesting without dropping the socket) needs a noVNC patch and
-  is only worth it if reconnects prove expensive.
+- **Pause when hidden.** On `visibilitychange` → hidden the framebuffer
+  stops immediately and the socket is left open: incremental update
+  requests are dropped and continuous updates are switched off, so a
+  backgrounded tab costs no data while the session (and everything the
+  desktop is running) stays exactly as it was. On `visible` one full
+  frame is requested and server push is switched back on, so a resume
+  paints in one round trip. If the OS froze the tab hard enough to kill
+  the socket, `visible` reconnects at once instead of waiting out the
+  backoff, and the reconnect no longer re-requests a desktop resize when
+  the size has not changed. (The earlier form — `rfb.disconnect()` after
+  a ~10 s grace — is gone: it made every app switch a reconnect.)
 - **Resume refresh.** On visible, reconnect if closed and request a full
   update; show the overlay immediately rather than a stale canvas.
 - **Network events.** Listen for `online`/`offline` and
   `navigator.connection` `change`; on offline show "no network" instead
   of a spinning reconnect.
-- **Half-open sockets.** noVNC's websocket can die silently after a
-  lock. Send a websocket-level ping every ~15 s and force a reconnect
-  after two missed pongs (the `/api/health` ping is a separate TCP
-  connection and cannot detect this).
+- **Half-open sockets.** A VNC session is legitimately silent (a viewer
+  watching a still desktop sends nothing for hours), so the proxy no
+  longer closes on silence alone: it sends a websocket ping to a quiet
+  client and closes only one that stops answering (browsers answer from
+  the network stack, so a backgrounded tab still counts as alive). A
+  frozen or dead client is dropped within ~45 s instead of two minutes.
 - **PWA polish.** Manifest `shortcuts` (Apps / Keyboard / Files),
   `display_override`, `launch_handler` and `id` are in. iOS
   `apple-touch-startup-image` splashes are deferred until there are
   device-sized art assets (a wrong-sized splash looks worse than none).
 
-**Done when:** 30 minutes idle in a background tab costs ~0 bytes and a
-resume paints within one RTT after reconnect; a dead socket is detected
-in under 30 s.
+**Done when:** 30 minutes in a background tab costs ~0 bytes, coming back
+paints in one round trip without a reconnect, and a socket that did die is
+detected within a minute.
 
 ## Phase 2 — adaptive quality (M) · shipped in 2.7.0
 
