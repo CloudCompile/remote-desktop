@@ -1563,11 +1563,23 @@ class Handler(http.BaseHandler):
             ["/home/ipai/.local/bin/chrome-lowmem"],
         ),
         "firefox": lambda: windows.focus_or_launch("Navigator|firefox", ["firefox"]),
-        "nautilus": lambda: windows.focus_or_launch("nautilus|Nautilus", ["nautilus"]),
         "terminal": lambda: procs.run_detached(["xterm"]),
     }
 
+    def _open_file_manager(self):
+        """Focus or launch whichever file manager is installed (#file-manager).
+        With none installed, say so instead of handing xdg-open a package that
+        does not exist and letting the desktop raise an error dialog."""
+        cmd = apps.file_manager_cmd()
+        if not cmd:
+            return {"ok": False, "error": "no file manager installed (apt-get install pcmanfm)"}
+        return windows.focus_or_launch(
+            "pcmanfm|Pcmanfm|thunar|Thunar|nautilus|Nautilus|nemo|Nemo|caja|Caja|dolphin|Dolphin", cmd
+        )
+
     def _open_app(self, name):
+        if name == "files":
+            return self._open_file_manager()
         fn = self.OPEN_MAP.get(name)
         if fn:
             return fn()
@@ -1878,6 +1890,30 @@ def _shutdown(httpd, signum, _frame):
     threading.Thread(target=httpd.shutdown, daemon=True).start()
 
 
+def _record_live_session():
+    """Record the display this server owns, so a test or a script on the same
+    box cannot write onto a desktop someone is using (#live-clipboard).
+    Best-effort: a read-only home must not stop the server from starting."""
+    try:
+        marker = config.live_marker_path()
+        os.makedirs(os.path.dirname(marker), exist_ok=True)
+        tmp = marker + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump(
+                {
+                    "display": config.DISPLAY,
+                    "pid": os.getpid(),
+                    "port": config.PORT,
+                    "vnc_port": config.VNC_PORT,
+                    "since": int(time.time()),
+                },
+                fh,
+            )
+        os.replace(tmp, marker)
+    except Exception:
+        log.log("live-session marker could not be written; clipboard guard is inert")
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else list(argv)
 
@@ -1942,6 +1978,7 @@ def main(argv=None):
     files.cleanup_partial_uploads()
     files.gc_transfers()  # #88: expire finished/abandoned transfer jobs
     store.restore_jobs()  # #66: job status survives a restart
+    _record_live_session()  # tells every other process on this box to keep off :1
     clipboard.prime_watcher()
     threading.Thread(target=clipboard.clipboard_watcher, daemon=True).start()
     threading.Thread(target=files.gc_loop, daemon=True, name="files-gc").start()  # #78/#88

@@ -726,6 +726,8 @@ function connect(){
     connected = false;
     releaseWakeLock();
     stopPing();
+    // a modifier held when the socket died would stay latched on the desktop
+    try { window.__touch?.releaseKeys?.(); } catch (_) {}
     // A clean close is still a close: the server restarting, or the OS
     // suspending the tab and taking the socket with it, looks exactly like
     // this. Only the user asking to disconnect ends the session for good —
@@ -1231,15 +1233,127 @@ $('bFull').addEventListener('click', async () => {
 // edge (and the buttons themselves) keep it reachable. (The bar is also
 // click-through between its buttons - see the CSS.)
 let barHideTimer = null;
+const BAR_POS_KEY = 'rd_barPos';
+const barEl = $('bar');
+let barDrag = null;          // { px, py, x, y, id } while dragging
+let barLongPress = null;     // long-press timer on touch
+let barDragMoved = false;
+
+/* Where the pill may sit: inside the safe-area insets, fully on screen. */
+function barInsets(){
+  const cs = getComputedStyle(document.documentElement);
+  const px = n => parseFloat(cs.getPropertyValue(n)) || 0;
+  return { t: px('--it'), r: px('--ir'), b: px('--ib') + px('--ikb'), l: px('--il') };
+}
+function barClamp(x, y){
+  const ins = barInsets();
+  const w = barEl.offsetWidth || 300, h = barEl.offsetHeight || 60;
+  return {
+    x: Math.round(Math.min(Math.max(x, ins.l), Math.max(ins.l, innerWidth - ins.r - w))),
+    y: Math.round(Math.min(Math.max(y, ins.t), Math.max(ins.t, innerHeight - ins.b - h))),
+  };
+}
+function barPlace(x, y, save){
+  const p = barClamp(x, y);
+  barEl.style.left = p.x + 'px';
+  barEl.style.top = p.y + 'px';
+  if (save) { try { localStorage.setItem(BAR_POS_KEY, JSON.stringify(p)); } catch (_) {} }
+  return p;
+}
+function barDefault(){
+  const ins = barInsets();
+  const h = barEl.offsetHeight || 60;
+  return { x: Math.round((innerWidth - (barEl.offsetWidth || 300)) / 2),
+           y: Math.round(innerHeight - ins.b - h - 10) };
+}
+/* Restore the remembered place, or park it bottom-centre. A pill the user has
+   never moved follows the viewport on every resize and rotation; a moved one
+   keeps its spot and is only clamped back inside the screen. Re-applied after
+   layout settles too: measuring before the pill has been laid out would park
+   it in the wrong place. */
+let barSavedPos = null;
+function barRestore(){
+  try { barSavedPos = JSON.parse(localStorage.getItem(BAR_POS_KEY) || 'null'); } catch (_) { barSavedPos = null; }
+  const ok = barSavedPos && typeof barSavedPos.x === 'number' && typeof barSavedPos.y === 'number';
+  const p = ok ? barSavedPos : barDefault();
+  barPlace(p.x, p.y, false);
+}
+barRestore();
+requestAnimationFrame(barRestore);
+addEventListener('load', barRestore);
+setTimeout(barRestore, 400);
+addEventListener('resize', barRestore);
+addEventListener('orientationchange', () => setTimeout(barRestore, 150));
+
+const swallowClick = e => { e.stopPropagation(); e.preventDefault(); };
+function barBeginDrag(px, py, id){
+  const r = barEl.getBoundingClientRect();
+  barDrag = { px, py, x: r.left, y: r.top, id };
+  barDragMoved = false;
+  barEl.classList.add('dragging');
+  clearTimeout(barHideTimer);            // never auto-hide mid-drag
+  try { barEl.setPointerCapture(id); } catch (_) {}
+}
+function barMoveDrag(e){
+  if (!barDrag || e.pointerId !== barDrag.id) return;
+  const dx = e.clientX - barDrag.px, dy = e.clientY - barDrag.py;
+  if (Math.abs(dx) + Math.abs(dy) > 3) barDragMoved = true;
+  barPlace(barDrag.x + dx, barDrag.y + dy, false);
+}
+function barEndDrag(e){
+  if (!barDrag) return;
+  const moved = barDragMoved;
+  try { barEl.releasePointerCapture(barDrag.id); } catch (_) {}
+  barDrag = null;
+  barEl.classList.remove('dragging');
+  const r = barEl.getBoundingClientRect();
+  barSavedPos = barPlace(r.left, r.top, true);
+  if (moved) {
+    // the release must not land as a tap on whatever is under the pointer
+    barEl.addEventListener('click', swallowClick, true);
+    setTimeout(() => barEl.removeEventListener('click', swallowClick, true), 350);
+  }
+  showBar();
+}
+function barCancelLongPress(){ clearTimeout(barLongPress); barLongPress = null; }
+
+barEl.addEventListener('pointerdown', e => {
+  if (barDrag) return;
+  const onGrip = !!e.target.closest('.barGrip');
+  const onButton = !!e.target.closest('button');
+  if (DESKTOP) {
+    // a plain press on the pill background drags at once; a press on a control
+    // is a press on that control
+    if (onButton) return;
+    barBeginDrag(e.clientX, e.clientY, e.pointerId);
+    e.preventDefault();
+    return;
+  }
+  // touch: hold for ~400 ms to pick the pill up, so a tap still presses a
+  // control. The grip is a deliberate target and can start at once.
+  const px = e.clientX, py = e.clientY, id = e.pointerId;
+  if (onGrip) { barBeginDrag(px, py, id); e.preventDefault(); return; }
+  barCancelLongPress();
+  barLongPress = setTimeout(() => { barLongPress = null; barBeginDrag(px, py, id); }, 400);
+}, { passive: false });
+
+/* Move and release are tracked on the window, not the pill: a fast drag takes
+   the pointer outside it, and a pill that never hears the release would stay in
+   drag mode and never save its new place. */
+addEventListener('pointermove', barMoveDrag);
+addEventListener('pointerup', e => { barCancelLongPress(); barEndDrag(e); });
+addEventListener('pointercancel', e => { barCancelLongPress(); barEndDrag(e); });
+barEl.addEventListener('contextmenu', e => { if (barDrag || !DESKTOP) e.preventDefault(); });
+
 function showBar(){
-  $('bar').classList.remove('hidden');
+  barEl.classList.remove('hidden');
   $('barHandle').classList.add('hidden');
   clearTimeout(barHideTimer);
   barHideTimer = setTimeout(hideBar, 6000);
 }
 function hideBar(){
   clearTimeout(barHideTimer);
-  $('bar').classList.add('hidden');
+  barEl.classList.add('hidden');
   $('barHandle').classList.remove('hidden');
 }
 $('barHandle').addEventListener('click', showBar);
@@ -1247,7 +1361,7 @@ $('barHandle').addEventListener('click', showBar);
   document.addEventListener(ev, e => {
     // interacting with the toolbar (re)arms its auto-hide; tapping the handle
     // is handled by its click below
-    if ($('bar').contains(e.target)) { showBar(); return; }
+    if ($('bar').contains(e.target)) { if (!barDrag) showBar(); return; }
     if ($('barHandle').contains(e.target) || e.target.closest('.sheet')) return;
     // any touch on the remote desktop gets the toolbar out of the way at once
     hideBar();

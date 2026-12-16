@@ -718,6 +718,24 @@ export function initTouch(app) {
   // Sticky/locked modifiers from the extra-keys panel must also apply to
   // special keys typed on the soft keyboard (Enter, Tab, arrows) — the text
   // paths go through /api/paste and cannot carry modifiers.
+  /* Modifiers this client has sent down and not yet released. A sequence cut
+     short — socket dying mid-press, a frozen tab, a rejected request — never
+     sends the matching keyUp, and then X keeps Super/Ctrl latched: every later
+     keystroke on the desktop becomes a shortcut instead of text. Everything
+     that holds a modifier now registers it here, and one path releases it. */
+  const heldMods = new Map();     // keysym -> code
+  const holdMod = (ks, code) => { if (ks !== undefined) heldMods.set(ks, code || ''); };
+  const releaseMod = ks => { if (ks !== undefined) heldMods.delete(ks); };
+  function releaseKeys() {
+    if (rfb && heldMods.size) {
+      for (const [ks, code] of [...heldMods]) {
+        try { rfb.sendKey(ks, code, false); } catch (_) {}
+      }
+    }
+    heldMods.clear();
+    for (const m of ['Ctrl', 'Alt', 'Shift', 'Win']) { mods[m] = false; locks[m] = false; }
+    try { buildExtraKeys(); } catch (_) {}
+  }
   const kbModStack = new Map();   // code -> modifiers pressed for that key
   const stickyMods = () => ['Ctrl', 'Alt', 'Shift', 'Win'].filter(m => mods[m] || locks[m]);
   const modKeysym = m => (DOMKeyTable[m] || [])[0];
@@ -727,17 +745,18 @@ export function initTouch(app) {
       if (down) {
         const ms = stickyMods();
         if (ms.length) {
-          for (const m of ms) { const ks = modKeysym(m); if (ks !== undefined) rfb.sendKey(ks, m, true); }
-          kbModStack.set(code, ms);
+          const held = [];
+          for (const m of ms) { const ks = modKeysym(m); if (ks !== undefined) { rfb.sendKey(ks, m, true); holdMod(ks, m); held.push(ks); } }
+          kbModStack.set(code, held);
         }
         rfb.sendKey(keysym, code, true);
       } else {
         rfb.sendKey(keysym, code, false);
-        const ms = kbModStack.get(code) || [];
-        for (const m of [...ms].reverse()) { const ks = modKeysym(m); if (ks !== undefined) rfb.sendKey(ks, m, false); }
+        const held = kbModStack.get(code) || [];
+        for (const ks of [...held].reverse()) { try { rfb.sendKey(ks, '', false); } catch (_) {} releaseMod(ks); }
         kbModStack.delete(code);
-        for (const m of ms) if (!locks[m]) mods[m] = false;   // one-shot unless locked
-        if (ms.length) buildExtraKeys();
+        for (const m of ['Ctrl', 'Alt', 'Shift', 'Win']) if (mods[m] && !locks[m]) mods[m] = false;
+        if (held.length) buildExtraKeys();
       }
     });
   };
@@ -943,21 +962,26 @@ export function initTouch(app) {
     }
     // combine with modifier keys the user toggled on the panel (#48)
     const sticky = [];
-    for (const m of ['Ctrl', 'Alt', 'Shift', 'Win']) {
-      if (mods[m] || locks[m]) {
-        const ks = (DOMKeyTable[m] || [])[0];
-        if (ks !== undefined) { rfb.sendKey(ks, m, true); sticky.push(m); }
+    try {
+      for (const m of ['Ctrl', 'Alt', 'Shift', 'Win']) {
+        if (mods[m] || locks[m]) {
+          const ks = (DOMKeyTable[m] || [])[0];
+          if (ks !== undefined) { rfb.sendKey(ks, m, true); holdMod(ks, m); sticky.push(m); }
+        }
       }
-    }
-    for (const [ks, name] of parsed.slice(0, -1)) rfb.sendKey(ks, name, true);
-    const [fks, fname] = parsed[parsed.length - 1];
-    rfb.sendKey(fks, fname, true);
-    rfb.sendKey(fks, fname, false);
-    for (const [ks, name] of parsed.slice(0, -1).reverse()) rfb.sendKey(ks, name, false);
-    for (const m of sticky.reverse()) {
-      const ks = (DOMKeyTable[m] || [])[0];
-      if (ks !== undefined) rfb.sendKey(ks, m, false);
-      if (!locks[m]) mods[m] = false;
+      for (const [ks, name] of parsed.slice(0, -1)) { rfb.sendKey(ks, name, true); holdMod(ks, name); }
+      const [fks, fname] = parsed[parsed.length - 1];
+      rfb.sendKey(fks, fname, true);
+      rfb.sendKey(fks, fname, false);
+    } finally {
+      // released even when a send throws: a half-sent combo must not leave a
+      // modifier latched on the desktop
+      for (const [ks, name] of parsed.slice(0, -1).reverse()) { try { rfb.sendKey(ks, name, false); } catch (_) {} releaseMod(ks); }
+      for (const m of sticky.reverse()) {
+        const ks = (DOMKeyTable[m] || [])[0];
+        if (ks !== undefined) { try { rfb.sendKey(ks, m, false); } catch (_) {} releaseMod(ks); }
+        if (!locks[m]) mods[m] = false;
+      }
     }
     for (const mm of ['Ctrl', 'Alt', 'Shift', 'Win'])
       if (mods[mm] && !locks[mm]) mods[mm] = false;
@@ -1047,6 +1071,16 @@ export function initTouch(app) {
         try { rfb.clipboardPasteFrom(text); } catch (_) {}
         if (app.status) app.status('Pasted to desktop');
       } catch (_) { if (app.status) app.status('Phone clipboard blocked', true); }
+    });
+    mk('Release', () => {
+      // the desktop can still hold a modifier from a connection that died
+      // mid-press; this sends the releases without needing to know which
+      releaseKeys();
+      for (const [name, ks] of Object.entries(MOD_TBL)) {
+        const sym = (DOMKeyTable[ks] || [])[0];
+        if (sym !== undefined && rfb) { try { rfb.sendKey(sym, name, false); } catch (_) {} }
+      }
+      if (app.status) app.status('Modifiers released');
     });
     mk('Close', () => { c.style.display = 'none'; });
     c.appendChild(cr);
@@ -1292,6 +1326,7 @@ export function initTouch(app) {
     if (dragging || dragLocked) { dragging = false; dragLocked = false; setPressed(false); }
     if (rafId) { cancelAnimationFrame(rafId); rafId = null; pending = null; }
     sendCursor(0);
+    releaseKeys();   // a backgrounded tab must not leave Super held on the desktop
   };
   addEventListener('blur', panic);
   document.addEventListener('visibilitychange', () => { if (document.hidden) panic(); });
@@ -1304,6 +1339,7 @@ export function initTouch(app) {
       resetZoom();                       // zoom resets cleanly on reconnect (#42)
     },
     setVpMode,                           // shell tells the layer about #43 modes
+    releaseKeys,                         // shell calls this on disconnect (#stuck-modifier)
     getZoom: () => zoom.z,
     resetZoom,
     setMode,

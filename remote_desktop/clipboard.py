@@ -113,7 +113,47 @@ def _clip_get_bytes(selection, target):
     return rc, out
 
 
+def live_display_in_use():
+    """True when this process would write onto a live session's X selections.
+
+    The control server records the display it owns in config.LIVE_MARKER. Every
+    other process on the same box — a test, a script, a tool from another
+    checkout — that resolves to that display is writing onto the desktop a
+    person is looking at, so it is refused unless it opts in explicitly with
+    RD_ALLOW_LIVE_CLIPBOARD=1. A test string reaching a live clipboard while
+    someone types is not a mistake worth leaving to discipline.
+    """
+    if config.ALLOW_LIVE_CLIPBOARD:
+        return False
+    try:
+        with open(config.live_marker_path()) as fh:
+            marker = json.load(fh)
+    except Exception:
+        return False
+    try:
+        owner = int(marker.get("pid") or 0)
+    except Exception:
+        return False
+    if owner == os.getpid():
+        return False  # the server itself owns this session
+    return str(marker.get("display") or "") == str(config.DISPLAY)
+
+
+def _clip_write_blocked(what):
+    """Refuse a selection write onto a live session, loudly."""
+    if not live_display_in_use():
+        return False
+    log.log(
+        "clipboard: refusing to write %s on the live session display (set RD_ALLOW_LIVE_CLIPBOARD=1 to override)"
+        % what,
+        display=config.DISPLAY,
+    )
+    return True
+
+
 def _clip_set(selection, text):
+    if _clip_write_blocked(selection):
+        return False
     # NOTE: xclip -i forks a background process that OWNS the selection and
     # stays alive. If we give it pipes, subprocess waits for the fork to
     # close them and times out. So: no pipes, detached, wait only for the
@@ -183,6 +223,8 @@ def clipboard_set_image(item):
     path = clip_image_path(item.get("id", "")) if isinstance(item, dict) else None
     if not path:
         return {"ok": False, "error": "image no longer available"}
+    if _clip_write_blocked("image"):
+        return {"ok": False, "error": "refusing to write the live session clipboard"}
     ok = True
     try:
         proc = subprocess.Popen(

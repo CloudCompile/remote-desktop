@@ -28,7 +28,7 @@ import socket
 import threading
 import time
 
-from . import config, limits, logging as log, ws
+from . import config, limits, logging as log, windows, ws
 
 _stats_lock = threading.Lock()
 _stats = {
@@ -431,6 +431,10 @@ def websocket_proxy(handler):
     log.log(f"ws proxy open  {handler.client_address[0]} -> {config.VNC_HOST}:{config.VNC_PORT}")
 
     stop = threading.Event()
+    # a close frame from the client means it is still alive to send its own
+    # key releases; anything else (silence, a dead socket, a frozen tab) can
+    # leave a modifier latched in X and nothing will ever release it
+    client_said_bye = [False]
     # shared with the reader thread: any client frame (data, ping, pong or
     # close) proves the browser is still holding the connection open
     last_activity = [time.time()]
@@ -450,6 +454,7 @@ def websocket_proxy(handler):
                 last_activity[0] = time.time()
                 op, payload = fr
                 if op == 0x8:  # close
+                    client_said_bye[0] = True
                     c2c.extend(ws._ws_close_frame())
                     _wake(wake_w)
                     break
@@ -568,6 +573,13 @@ def websocket_proxy(handler):
         with _live_lock:
             _live.discard(handler)
         limits.release("ws")
+        if not client_said_bye[0]:
+            # the peer vanished mid-press: release anything it left held, or
+            # every later keystroke on that desktop arrives as a shortcut
+            try:
+                windows.release_modifiers()
+            except Exception:
+                pass
         log.log(f"ws proxy close {handler.client_address[0]}")
 
 
