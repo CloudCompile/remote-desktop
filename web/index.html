@@ -78,12 +78,24 @@
   /* bottom toolbar: thumb-reachable, safe-area aware.
      The bar itself is click-through so only its buttons intercept touches;
      taps between/around buttons reach the remote desktop underneath. */
-  #bar{position:absolute;left:0;right:0;bottom:var(--ikb,0px);z-index:11;display:flex;justify-content:space-around;
-       padding:6px calc(var(--ir) + 6px) calc(var(--ib) + 6px) calc(var(--il) + 6px);
-       background:linear-gradient(transparent,var(--bar-grad) 30%);
+  /* A floating pill, not a dock (#mobile): a full-width strip pinned to the
+     bottom edge leaves the last rows of the desktop unreachable on a phone,
+     because every touch in that band lands on a button. The bar is now an
+     auto-width pill lifted off the edge, so the screen either side of it and
+     the strip below it stay touch-through, and the pill itself is one
+     translucent surface. It still hides after the idle timeout. */
+  #bar{position:absolute;left:50%;bottom:calc(var(--ib) + var(--ikb,0px) + 10px);
+       transform:translateX(-50%);z-index:11;display:flex;justify-content:center;gap:4px;
+       max-width:calc(100vw - 16px);padding:6px;border-radius:22px;
+       background:var(--pill);border:1px solid var(--line);
+       box-shadow:0 6px 22px var(--shadow);
+       backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);
+       overflow-x:auto;overflow-y:hidden;scrollbar-width:none;
        pointer-events:none;transition:opacity .25s, transform .25s}
-  #bar.hidden{opacity:0;transform:translateY(100%);pointer-events:none}
-  #bar button{pointer-events:auto;min-width:44px;min-height:48px;border:0;border-radius:12px;background:var(--bar-btn);
+  #bar::-webkit-scrollbar{display:none}
+  #bar.hidden{opacity:0;transform:translate(-50%,140%);pointer-events:none}
+  #bar button{pointer-events:auto;flex:0 0 auto;min-width:44px;min-height:48px;border:0;border-radius:16px;
+              background:transparent;
               color:var(--fg);font-size:11px;display:flex;flex-direction:column;align-items:center;justify-content:center;
               gap:2px;padding:4px 6px;-webkit-tap-highlight-color:transparent;touch-action:manipulation}
   #bar button:active{background:var(--accent);color:var(--accent-fg)}
@@ -305,7 +317,9 @@
   html.desktop #bar{
     left:0;right:0;bottom:0;height:var(--dock);display:flex;justify-content:center;align-items:center;
     gap:4px;padding:0 10px;background:var(--sheet);background-image:none;
-    border-top:1px solid var(--line);box-shadow:0 -2px 14px rgba(0,0,0,.35);
+    border:0;border-top:1px solid var(--line);border-radius:0;max-width:none;
+    backdrop-filter:none;-webkit-backdrop-filter:none;
+    box-shadow:0 -2px 14px rgba(0,0,0,.35);
     pointer-events:auto;opacity:1;transform:none;transition:none;
     overflow-x:auto;overflow-y:hidden;scrollbar-width:none}
   html.desktop #bar::-webkit-scrollbar{display:none}

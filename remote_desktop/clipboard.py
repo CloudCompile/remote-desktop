@@ -581,9 +581,15 @@ def flush():
 
 
 def clipboard_watcher(stop_event=None):
-    """Background: watch the X selections so anything copied inside the remote
-    desktop (Ctrl+C in apps, plain selection in terminals) lands in history —
-    including images and file URI lists (#71)."""
+    """Background: watch the X CLIPBOARD so anything copied inside the remote
+    desktop lands in history — including images and file URI lists (#71).
+
+    PRIMARY is deliberately not watched. On X11 a plain mouse or finger drag
+    sets PRIMARY, so watching it turned every text selection into a clipboard
+    entry — and with phone sync on, into a phone clipboard overwrite, one
+    per drag (#drag-select). Copying is an explicit act: the app's own copy,
+    Ctrl+C, or the copy button. PRIMARY is still read when the phone pastes
+    into the desktop, so terminal middle-click style pastes keep working."""
     global _clip_last_uri
     while not (stop_event and stop_event.is_set()):
         time.sleep(1.5)
@@ -595,11 +601,10 @@ def clipboard_watcher(stop_event=None):
                 _clip_last_sel["clipboard"] = cb
                 _clip_last_sel["primary"] = prim
             else:
-                # record each selection that changed (both can change at once)
+                # only an explicit copy (the CLIPBOARD selection) is recorded;
+                # PRIMARY tracks a selection being dragged, not a copy
                 if cb and cb != _clip_last_sel["clipboard"]:
                     clip_add(cb, "desktop")
-                if prim and prim != _clip_last_sel["primary"] and prim != cb:
-                    clip_add(prim, "desktop")
                 _clip_last_sel["clipboard"] = cb
                 _clip_last_sel["primary"] = prim
             # images (#71): the clipboard may hold a screenshot even when the
