@@ -75,25 +75,22 @@
   #status.show{opacity:1}
   #status.err{color:var(--err)}
 
-  /* bottom toolbar: thumb-reachable, safe-area aware.
-     The bar itself is click-through so only its buttons intercept touches;
-     taps between/around buttons reach the remote desktop underneath. */
-  /* A floating pill, not a dock (#mobile): a full-width strip pinned to the
-     bottom edge leaves the last rows of the desktop unreachable on a phone,
-     because every touch in that band lands on a button. The bar is now an
-     auto-width pill lifted off the edge, so the screen either side of it and
-     the strip below it stay touch-through, and the pill itself is one
-     translucent surface. It still hides after the idle timeout. */
-  #bar{position:absolute;left:50%;bottom:calc(var(--ib) + var(--ikb,0px) + 10px);
-       transform:translateX(-50%);z-index:11;display:flex;justify-content:center;gap:4px;
-       max-width:calc(100vw - 16px);padding:6px;border-radius:22px;
+  /* The one controls surface at every viewport: a floating pill (#pill).
+     It is click-through so only its buttons and grip take touches — taps
+     between buttons reach the remote desktop underneath — and its position is
+     set by shell.js, which remembers where it was dragged and clamps it inside
+     the safe-area insets. A dock pinned to the bottom edge is gone: on a phone
+     it made the last rows of the desktop unreachable. */
+  #bar{position:absolute;left:0;top:0;z-index:11;display:flex;justify-content:center;align-items:center;
+       gap:2px;max-width:calc(100vw - 16px);padding:6px 8px 6px 4px;border-radius:22px;
        background:var(--pill);border:1px solid var(--line);
        box-shadow:0 6px 22px var(--shadow);
        backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);
        overflow-x:auto;overflow-y:hidden;scrollbar-width:none;
-       pointer-events:none;transition:opacity .25s, transform .25s}
+       pointer-events:none;transition:opacity .2s;touch-action:none}
   #bar::-webkit-scrollbar{display:none}
-  #bar.hidden{opacity:0;transform:translate(-50%,140%);pointer-events:none}
+  #bar.hidden{opacity:0;pointer-events:none}
+  #bar.hidden .barGrip{pointer-events:none}
   #bar button{pointer-events:auto;flex:0 0 auto;min-width:44px;min-height:48px;border:0;border-radius:16px;
               background:transparent;
               color:var(--fg);font-size:11px;display:flex;flex-direction:column;align-items:center;justify-content:center;
@@ -102,6 +99,16 @@
   #bar button svg{width:22px;height:22px;fill:currentColor}
   #bar button.on{background:var(--accent);color:var(--accent-fg)}
   #bar button.bar-hidden{display:none}
+  /* the grip is the drag surface: it is the only part of the pill that takes a
+     pointer down without pressing a control, so touch-through in the gaps and
+     a tap on a button both keep working */
+  #bar .barGrip{pointer-events:auto;flex:0 0 auto;align-self:stretch;display:flex;align-items:center;
+                justify-content:center;width:16px;border-radius:14px;color:var(--muted);
+                font-size:12px;line-height:1;letter-spacing:-1px;cursor:grab;
+                touch-action:none;-webkit-user-select:none;user-select:none;
+                -webkit-tap-highlight-color:transparent}
+  #bar .barGrip:active,#bar.dragging .barGrip{cursor:grabbing}
+  #bar.dragging{transition:none;box-shadow:0 10px 30px var(--shadow);border-color:var(--accent)}
   /* grab handle shown while the toolbar is hidden; tap to reveal */
   #barHandle{position:absolute;left:50%;bottom:calc(var(--ib) + var(--ikb,0px) + 8px);z-index:11;
              transform:translateX(-50%);display:flex;align-items:center;justify-content:center;gap:6px;
@@ -310,30 +317,18 @@
   /* ------------------------------------------------------------------ *
    *  Desktop shell (fine pointer + hover): docked toolbar, dialog menus *
    * ------------------------------------------------------------------ */
-  html.desktop{--dock:64px}
-  /* the dock is real chrome, not an overlay: the canvas host ends above it so
-     the remote desktop is never covered by the toolbar */
-  html.desktop #screen{bottom:var(--dock)}
-  html.desktop #bar{
-    left:0;right:0;bottom:0;height:var(--dock);display:flex;justify-content:center;align-items:center;
-    gap:4px;padding:0 10px;background:var(--sheet);background-image:none;
-    border:0;border-top:1px solid var(--line);border-radius:0;max-width:none;
-    backdrop-filter:none;-webkit-backdrop-filter:none;
-    box-shadow:0 -2px 14px rgba(0,0,0,.35);
-    pointer-events:auto;opacity:1;transform:none;transition:none;
-    overflow-x:auto;overflow-y:hidden;scrollbar-width:none}
-  html.desktop #bar::-webkit-scrollbar{display:none}
-  html.desktop #bar.hidden{opacity:1;transform:none;pointer-events:auto;display:flex}
-  html.desktop #bar button{flex:0 0 auto;min-width:66px;min-height:52px;background:transparent;
-    border-radius:10px;color:var(--muted);font-size:11px;gap:3px}
-  html.desktop #bar button:hover{background:var(--card2);color:var(--fg)}
-  html.desktop #bar button.on{background:var(--accent);color:var(--accent-fg)}
-  html.desktop #bar button svg{width:20px;height:20px}
-  html.desktop #barHandle{display:none!important}
-  /* desktop: status lives at the top so dialog menus and the dock never hide it */
+  /* The dock is retired (#pill): the floating pill is the controls surface on
+     a desktop too, so the canvas host fills the viewport at every size. */
+  html.desktop #screen{bottom:0}
+  /* a mouse drags the pill from anywhere on it — no long-press needed — so the
+     whole surface takes pointer events here, where touch-through is moot */
+  html.desktop #bar{pointer-events:auto;cursor:grab}
+  html.desktop #bar.dragging{cursor:grabbing}
+  html.desktop #bar button{cursor:pointer}
+  /* desktop: status lives at the top so dialog menus and the pill never hide it */
   html.desktop #status{top:10px;bottom:auto;z-index:60;max-width:min(680px,90vw)}
-  html.desktop #toast{bottom:calc(var(--dock) + 18px)}
-  html.desktop #extraKeys{bottom:var(--dock)}
+  html.desktop #toast{bottom:18px}
+  html.desktop #extraKeys{bottom:0}
 
   /* menus become centered dialogs, not top sheets */
   html.desktop .sheet{
@@ -408,6 +403,7 @@
     <span id="netDot" aria-hidden="true"></span><span data-i18n="bar.controls">Controls</span>
   </button>
   <div id="bar">
+    <span class="barGrip" id="barGrip" role="button" tabindex="-1" aria-label="Move controls">&#10303;</span>
     <button id="bApps" aria-label="Apps"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z"/></svg><span data-i18n="bar.apps">Apps</span></button>
     <button id="bWins" aria-label="Windows"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 5h20v14H2V5zm2 2v10h16V7H4zm2 2h7v6H6V9zm9 0h5v3h-5V9zm0 5h5v3h-5v-3z"/></svg><span data-i18n="bar.windows">Windows</span></button>
     <button id="bStore" aria-label="App store"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a2 2 0 100 4 2 2 0 000-4zm10 0a2 2 0 100 4 2 2 0 000-4zM7.2 14h9.6c.75 0 1.4-.4 1.7-1.1l3.3-6.9-1.8-.9L16.8 12H7.3L4.3 4H1v2h2l3.6 7.6-1.4 2.5C4.5 17.4 5.5 19 7 19h12v-2H7.2l1-2z"/></svg><span data-i18n="bar.store">Store</span></button>
