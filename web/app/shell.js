@@ -1345,26 +1345,35 @@ addEventListener('pointerup', e => { barCancelLongPress(); barEndDrag(e); });
 addEventListener('pointercancel', e => { barCancelLongPress(); barEndDrag(e); });
 barEl.addEventListener('contextmenu', e => { if (barDrag || !DESKTOP) e.preventDefault(); });
 
+function anySheetOpen(){
+  return sheets.some(s => s.classList.contains('show'));
+}
 function showBar(){
   barEl.classList.remove('hidden');
   $('barHandle').classList.add('hidden');
   clearTimeout(barHideTimer);
-  barHideTimer = setTimeout(hideBar, 6000);
+  // a menu holds the pill open: collapsing the pill takes the menu down too, so
+  // the idle clock waits for the menu to be dismissed instead of eating it
+  barHideTimer = setTimeout(() => { if (!anySheetOpen()) hideBar(); }, 6000);
 }
+/* Collapsing ends any open menu, so the pill never comes back holding the menu
+   it was collapsed with. */
 function hideBar(){
   clearTimeout(barHideTimer);
+  if (anySheetOpen()) closeSheets();
   barEl.classList.add('hidden');
   $('barHandle').classList.remove('hidden');
 }
-$('barHandle').addEventListener('click', showBar);
+$('barHandle').addEventListener('click', () => { closeSheets(); showBar(); });
 ['pointerdown'].forEach(ev => {
   document.addEventListener(ev, e => {
     // interacting with the toolbar (re)arms its auto-hide; tapping the handle
     // is handled by its click below
     if ($('bar').contains(e.target)) { if (!barDrag) showBar(); return; }
     if ($('barHandle').contains(e.target) || e.target.closest('.sheet')) return;
-    // any touch on the remote desktop gets the toolbar out of the way at once
-    hideBar();
+    // a tap on the remote desktop puts an open menu away and leaves the pill
+    // where it is: it neither collapses the pill nor re-arms the idle clock
+    closeSheets();
   }, true);
 });
 hideBar();
